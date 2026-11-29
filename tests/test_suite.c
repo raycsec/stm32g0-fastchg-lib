@@ -262,8 +262,9 @@ static void test_dpdm_nonblocking_and_ufcs_broadcast(void) {
     CHECK(dpdm_sink_ufcs_handshake(&fc.dpdm) == FASTCHG_OK && fc.dpdm.ov.ufcs.cap_count == 2u, "UFCS 2.0 handshake");
     CHECK(dpdm_sink_ufcs_request(&fc.dpdm, 10000u, 5000u) == FASTCHG_OK && fc.dpdm.current_ma == 4000u, "UFCS 2.0 40W cap");
     CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_UFCS_2_0) == FASTCHG_OK, "UFCS 2.0 Source start");
-    CHECK(dpdm_source_ufcs_push_power_change(&fc.dpdm, 9000u, 3000u) == FASTCHG_OK && fc.dpdm.current_mv == 9000u,
-          "UFCS 2.0 Source dynamic PowerChange pushed");
+    CHECK(dpdm_source_ufcs_push_power_change(&fc.dpdm, 9000u, 3000u) == FASTCHG_OK &&
+          fc.dpdm.current_mv == 5000u && env.vbus_mv == 5000u,
+          "UFCS 2.0 Source PowerChange advertises 9V ceiling without unrequested VBUS jump");
 }
 
 static void test_vendor_overlay_arena(void) {

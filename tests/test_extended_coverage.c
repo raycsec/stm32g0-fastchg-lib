@@ -296,16 +296,40 @@ static void test_spec_conformance(void) {
                                       UFCS_MTYPE_DATA, UFCS_DATA_REQUEST, req_pl, 8u);
         CHECK(dpdm_source_handle_ufcs_rx(&fc.dpdm, ufcs_frame, flen) == FASTCHG_OK && fc.dpdm.current_mv == 11000u &&
               fc.dpdm.current_ma == 5000u, "Spec: UFCS Source unlocks 55W after auth");
+        CHECK(dpdm_source_ufcs_push_power_change(&fc.dpdm, 9000u, 3000u) == FASTCHG_OK &&
+              fc.dpdm.current_mv == 9000u && fc.dpdm.current_ma == 3000u &&
+              env.vbus_mv == 9000u && env.ibus_ma == 3000,
+              "Spec: UFCS Source power_change derating updates power stage VBUS target");
         sim_env_advance_ms(&env, &fc, 600u);
         CHECK(fc.dpdm.state == DPDM_STATE_IDLE && env.vbus_mv == 5000u,
               "Spec: UFCS Source WDT timeout drops VBUS to 5V and resets DPDM");
     }
 
-    /* BC 1.2 SDP & CDP Source modes */
-    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_BC12_SDP) == FASTCHG_OK && fc.dpdm.current_ma == 500u,
-          "Spec: BC 1.2 SDP Source mode");
-    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_BC12_CDP) == FASTCHG_OK && fc.dpdm.current_ma == 1500u,
-          "Spec: BC 1.2 CDP Source mode");
+    /* BC 1.2 SDP / CDP / Apple 2.4A / Samsung 2A Source modes push VBUS target & clamp limits */
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_BC12_SDP) == FASTCHG_OK &&
+          fc.dpdm.current_mv == 5000u && fc.dpdm.current_ma == 500u &&
+          env.vbus_mv == 5000u && env.ibus_ma == 500u,
+          "Spec: BC 1.2 SDP Source mode programs 5V/500mA to power stage");
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_BC12_CDP) == FASTCHG_OK &&
+          fc.dpdm.current_mv == 5000u && fc.dpdm.current_ma == 1500u &&
+          env.vbus_mv == 5000u && env.ibus_ma == 1500u,
+          "Spec: BC 1.2 CDP Source mode programs 5V/1500mA to power stage");
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_APPLE_2P4A) == FASTCHG_OK &&
+          fc.dpdm.current_mv == 5000u && fc.dpdm.current_ma == 2400u &&
+          env.vbus_mv == 5000u && env.ibus_ma == 2400u,
+          "Spec: Apple 2.4A Source mode programs 5V/2400mA to power stage");
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_SAMSUNG_2A) == FASTCHG_OK &&
+          fc.dpdm.current_mv == 5000u && fc.dpdm.current_ma == 2000u &&
+          env.vbus_mv == 5000u && env.ibus_ma == 2000u,
+          "Spec: Samsung 2A Source mode programs 5V/2000mA to power stage");
+    {
+        uint32_t saved_max_ma = fc.limits.source_max_ma;
+        fc.limits.source_max_ma = 1200u;
+        CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_APPLE_2P4A) == FASTCHG_OK &&
+              fc.dpdm.current_ma == 1200u && env.ibus_ma == 1200u,
+              "Spec: Legacy Source mode clamps power stage current to source_max_ma");
+        fc.limits.source_max_ma = saved_max_ma;
+    }
 
     /* MTK PE+ 1.1 step-down flag */
     dpdm_reset(&fc.dpdm);
@@ -1060,9 +1084,10 @@ static void test_g0b1_port_upgrades(void) {
     CHECK(dpdm_hal.usb_sof_detected(dpdm_hal.ctx) == true, "Port: USB_DRD_FS SOF flag detected");
 
     /* 17d. Non-blocking async USART3 DMA+IDLE ISR path */
-    CHECK(dpdm_hal.set_mode(dpdm_hal.ctx, FASTCHG_DPDM_MODE_UFCS_UART) == FASTCHG_OK,
-          "Port: Re-enter UFCS UART mode");
     port2.uart_async_mode = true;
+    CHECK(dpdm_hal.set_mode(dpdm_hal.ctx, FASTCHG_DPDM_MODE_UFCS_UART) == FASTCHG_OK &&
+          (G0B1_DMA1->CH[1].CCR & 1u) != 0u && (G0B1_USART3->CR1 & (1u << 4)) != 0u,
+          "Port: Async UFCS UART mode immediately arms RX DMA + IDLEIE");
     CHECK(dpdm_hal.uart_tx(dpdm_hal.ctx, tx_sample, 4u) == FASTCHG_OK && port2.uart_tx_busy == true,
           "Port: Async USART3 TX arms DMA and returns immediately");
     G0B1_USART3->ISR = (1u << 6); /* TC */
@@ -1073,11 +1098,12 @@ static void test_g0b1_port_upgrades(void) {
     G0B1_USART3->ISR = (1u << 4); /* IDLE */
     fastchg_g0b1_usart3_isr(&port2);
     CHECK(dpdm_hal.uart_rx(dpdm_hal.ctx, rx_buf, sizeof(rx_buf), &rx_len) == FASTCHG_OK &&
-          rx_len == 4u && memcmp(rx_buf, tx_sample, 4u) == 0,
-          "Port: Async USART3 IDLE ISR delivers latched RX frame with zero wait");
+          rx_len == 4u && memcmp(rx_buf, tx_sample, 4u) == 0 &&
+          (G0B1_DMA1->CH[1].CCR & 1u) != 0u && (G0B1_USART3->CR1 & (1u << 4)) != 0u,
+          "Port: Async USART3 IDLE ISR delivers latched RX frame and re-arms RX DMA + IDLEIE");
 }
 
-/* 18. PRL TX livelock guard: PHY reporting BUSY forever must still retry-limit & time out */
+/* 18. PRL TX livelock guard: a PHY that reports BUSY forever must still retry-limit & time out */
 
 static int g_busy_tx_calls = 0;
 static int g_busy_timeout_evts = 0;
@@ -1129,6 +1155,7 @@ static void test_prl_busy_livelock_guard(void) {
     }
     CHECK(g_busy_timeout_evts == 1, "R16: TX timeout not re-fired across uint32_t wrap");
 }
+
 int main(void) {
     test_timestamp_wraparound();
     test_g0b1_mmio_and_isr();

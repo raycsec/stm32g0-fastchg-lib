@@ -55,6 +55,8 @@ static uint32_t g0b1_tim2_1ms_psc(const fastchg_g0b1_port_t *port) {
     return (khz > 1u) ? (khz - 1u) : 0u;
 }
 
+static void g0b1_usart3_arm_rx_dma(fastchg_g0b1_port_t *port, uint16_t cap);
+
 static uint32_t g0b1_usart_brr(const fastchg_g0b1_port_t *port, uint32_t baud) {
     uint32_t clk = g0b1_sysclk(port);
     if (baud == 0u) { baud = 115200u; }
@@ -245,12 +247,15 @@ static fastchg_err_t g0b1_dpdm_set_mode(void *ctx, fastchg_dpdm_hw_mode_t mode) 
         G0B1_USART3->CR3 = (1u << 3) | (1u << 6) | (1u << 7); /* HDSEL, DMAR, DMAT */
         g0b1_dmamux_set(1u, G0B1_DMAMUX_REQ_USART3_RX);
         g0b1_dmamux_set(2u, G0B1_DMAMUX_REQ_USART3_TX);
+        G0B1_USART3->CR1 = (1u << 0) | (1u << 2); /* UE | RE (TE enabled only during TX) */
         if (port) {
             port->uart_tx_busy = false;
             port->uart_rx_ready = false;
             port->uart_rx_len = 0u;
+            if (port->uart_async_mode) {
+                g0b1_usart3_arm_rx_dma(port, (uint16_t)sizeof(port->uart_rx_dma_buf));
+            }
         }
-        G0B1_USART3->CR1 = (1u << 0) | (1u << 2); /* UE | RE (TE enabled only during TX) */
     } else if (mode == FASTCHG_DPDM_MODE_PULSE_1WIRE || mode == FASTCHG_DPDM_MODE_VOOC_SYNC) {
         G0B1_USART3->CR1 &= ~1u;
         G0B1_DAC1->CR &= ~((1u << 0) | (1u << 16));
@@ -509,8 +514,10 @@ static fastchg_err_t g0b1_dpdm_uart_rx(void *ctx, uint8_t *buf, uint16_t max_len
     }
     cap = (max_len > sizeof(port->uart_rx_dma_buf)) ? (uint16_t)sizeof(port->uart_rx_dma_buf) : max_len;
     if (port->uart_async_mode) {
-        /* Zero-wait async RX: consume frame latched by fastchg_g0b1_usart3_isr() */
+        /* Zero-wait async RX: check, copy, clear & re-arm atomically under IRQ lock */
+        uint32_t irq_state = g0b1_dpdm_irq_save();
         if (!port->uart_rx_ready) {
+            g0b1_dpdm_irq_restore(irq_state);
             *out_len = 0u;
             return FASTCHG_ERR_BUSY;
         }
@@ -521,6 +528,10 @@ static fastchg_err_t g0b1_dpdm_uart_rx(void *ctx, uint8_t *buf, uint16_t max_len
         *out_len = got;
         port->uart_rx_ready = false;
         port->uart_rx_len = 0u;
+        if (!port->uart_tx_busy) {
+            g0b1_usart3_arm_rx_dma(port, (uint16_t)sizeof(port->uart_rx_dma_buf));
+        }
+        g0b1_dpdm_irq_restore(irq_state);
         return FASTCHG_OK;
     }
     g0b1_usart3_arm_rx_dma(port, cap);

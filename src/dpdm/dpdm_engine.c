@@ -287,14 +287,17 @@ fastchg_err_t dpdm_source_on_qc_pulse(dpdm_engine_t *eng, bool inc, bool is_qc3_
         if (next_mv > max_mv) { next_mv = max_mv; }
         if (next_mv < min_mv) { next_mv = min_mv; }
     }
-    eng->current_mv = (uint16_t)next_mv;
-    eng->active_proto = is_qc3_plus ? FASTCHG_PROTO_QC3_PLUS : FASTCHG_PROTO_QC3_0;
-    if (eng->pwr && eng->pwr->set_vbus_target) {
+    {
         uint32_t ma_out = 3000u;
         uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
         dpdm_clamp_source_vi(eng, &next_mv, &ma_out);
-        eng->current_mv = (uint16_t)next_mv; eng->current_ma = (uint16_t)ma_out;
-        return eng->pwr->set_vbus_target(eng->pwr->ctx, next_mv, ma_out, slew);
+        if (eng->pwr && eng->pwr->set_vbus_target) {
+            fastchg_err_t err = eng->pwr->set_vbus_target(eng->pwr->ctx, next_mv, ma_out, slew);
+            if (err != FASTCHG_OK) { return err; }
+        }
+        eng->current_mv = (uint16_t)next_mv;
+        eng->current_ma = (uint16_t)ma_out;
+        eng->active_proto = is_qc3_plus ? FASTCHG_PROTO_QC3_PLUS : FASTCHG_PROTO_QC3_0;
     }
     return FASTCHG_OK;
 #endif
@@ -601,8 +604,13 @@ fastchg_err_t dpdm_source_handle_ufcs_rx(dpdm_engine_t *eng, const uint8_t *fram
         rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
                                       eng->ov.ufcs.ver, UFCS_MTYPE_CTRL, UFCS_CTRL_ACK, NULL, 0u);
         if (rlen > 0u) { (void)eng->hw->uart_tx(eng->hw->ctx, resp, rlen); }
-        if (eng->pwr && eng->pwr->set_vbus_target) {
-            (void)eng->pwr->set_vbus_target(eng->pwr->ctx, 5000u, 3000u, 15u);
+        {
+            uint32_t smv = 5000u, sma = 500u;
+            uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
+            dpdm_clamp_source_vi(eng, &smv, &sma);
+            if (eng->pwr && eng->pwr->set_vbus_target) {
+                (void)eng->pwr->set_vbus_target(eng->pwr->ctx, smv, sma, slew);
+            }
         }
         dpdm_reset(eng);
         return FASTCHG_OK;
@@ -726,8 +734,18 @@ fastchg_err_t dpdm_source_ufcs_push_power_change(dpdm_engine_t *eng, uint32_t ma
     eng->ov.ufcs.msg_num = (uint8_t)((eng->ov.ufcs.msg_num + 1u) & 0x0Fu);
     if (flen == 0u) { return FASTCHG_ERR_OVERFLOW; }
     {
+        uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
         fastchg_err_t err = eng->hw->uart_tx(eng->hw->ctx, frame, flen);
-        if (err == FASTCHG_OK) { eng->current_mv = (uint16_t)max_mv; eng->current_ma = (uint16_t)max_ma; }
+        if (err == FASTCHG_OK && (eng->current_mv > max_mv || eng->current_ma > max_ma)) {
+            uint32_t new_mv = (eng->current_mv > max_mv) ? max_mv : (uint32_t)eng->current_mv;
+            uint32_t new_ma = (eng->current_ma > max_ma) ? max_ma : (uint32_t)eng->current_ma;
+            if (eng->pwr && eng->pwr->set_vbus_target) {
+                err = eng->pwr->set_vbus_target(eng->pwr->ctx, new_mv, new_ma, slew);
+                if (err != FASTCHG_OK) { return err; }
+            }
+            eng->current_mv = (uint16_t)new_mv;
+            eng->current_ma = (uint16_t)new_ma;
+        }
         return err;
     }
 #endif
@@ -892,10 +910,15 @@ fastchg_err_t dpdm_source_start(dpdm_engine_t *eng, fastchg_proto_t adv_proto) {
     }
     if (adv_proto == FASTCHG_PROTO_UFCS_1_0 || adv_proto == FASTCHG_PROTO_UFCS_2_0) {
 #if FASTCHG_ENABLE_UFCS_SOURCE
+        uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
+        uint32_t smv = 5000u, sma = 3000u;
         eng->ov.ufcs.ver = (adv_proto == FASTCHG_PROTO_UFCS_2_0) ? UFCS_VER_2_0 : UFCS_VER_1_0;
         eng->ov.ufcs.wdt_ms = 5000u;
         eng->ov.ufcs.wdt_ts_ms = dpdm_now(eng);
         if (eng->hw->set_mode) { (void)eng->hw->set_mode(eng->hw->ctx, FASTCHG_DPDM_MODE_UFCS_UART); }
+        dpdm_clamp_source_vi(eng, &smv, &sma);
+        if (eng->pwr && eng->pwr->set_vbus_target) { (void)eng->pwr->set_vbus_target(eng->pwr->ctx, smv, sma, slew); }
+        eng->current_mv = (uint16_t)smv; eng->current_ma = (uint16_t)sma;
         eng->state = DPDM_STATE_SRC_UFCS_ACTIVE;
         return FASTCHG_OK;
 #else
@@ -903,25 +926,35 @@ fastchg_err_t dpdm_source_start(dpdm_engine_t *eng, fastchg_proto_t adv_proto) {
         return FASTCHG_ERR_NO_SUPPORT;
 #endif
     }
-    if (eng->hw->set_mode) { (void)eng->hw->set_mode(eng->hw->ctx, FASTCHG_DPDM_MODE_DAC_ADC); }
-    if (adv_proto == FASTCHG_PROTO_BC12_SDP) {
-        if (eng->hw->set_mode) { (void)eng->hw->set_mode(eng->hw->ctx, FASTCHG_DPDM_MODE_HIZ); }
-        eng->current_mv = 5000u; eng->current_ma = 500u;
-    } else if (adv_proto == FASTCHG_PROTO_BC12_CDP) {
-        if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, -1); }
-        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
-        eng->current_mv = 5000u; eng->current_ma = 1500u;
-    } else if (adv_proto == FASTCHG_PROTO_APPLE_2P4A) {
-        if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 2700); }
-        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 2700); }
-        eng->current_mv = 5000u; eng->current_ma = 2400u;
-    } else if (adv_proto == FASTCHG_PROTO_SAMSUNG_2A) {
-        if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 1200); }
-        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 1200); }
-        eng->current_mv = 5000u; eng->current_ma = 2000u;
-    } else {
-        if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 600); }
-        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
+    {
+        uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
+        uint32_t smv = 5000u, sma = 1500u;
+        if (adv_proto == FASTCHG_PROTO_BC12_SDP) {
+            if (eng->hw->set_mode) { (void)eng->hw->set_mode(eng->hw->ctx, FASTCHG_DPDM_MODE_HIZ); }
+            sma = 500u;
+        } else {
+            if (eng->hw->set_mode) { (void)eng->hw->set_mode(eng->hw->ctx, FASTCHG_DPDM_MODE_DAC_ADC); }
+            if (adv_proto == FASTCHG_PROTO_BC12_CDP) {
+                if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, -1); }
+                if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
+                sma = 1500u;
+            } else if (adv_proto == FASTCHG_PROTO_APPLE_2P4A) {
+                if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 2700); }
+                if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 2700); }
+                sma = 2400u;
+            } else if (adv_proto == FASTCHG_PROTO_SAMSUNG_2A) {
+                if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 1200); }
+                if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 1200); }
+                sma = 2000u;
+            } else {
+                if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 600); }
+                if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
+                sma = 1500u;
+            }
+        }
+        dpdm_clamp_source_vi(eng, &smv, &sma);
+        if (eng->pwr && eng->pwr->set_vbus_target) { (void)eng->pwr->set_vbus_target(eng->pwr->ctx, smv, sma, slew); }
+        eng->current_mv = (uint16_t)smv; eng->current_ma = (uint16_t)sma;
     }
     eng->state = DPDM_STATE_SRC_LEGACY_ADV;
     return FASTCHG_OK;
@@ -1032,8 +1065,11 @@ void dpdm_tick(dpdm_engine_t *eng, uint32_t now_ms) {
                 dpdm_reset(eng); break;
             }
             if (eng->ov.ufcs.wdt_ms > 0u && (now_ms - eng->ov.ufcs.wdt_ts_ms) >= eng->ov.ufcs.wdt_ms) {
+                uint32_t smv = 5000u, sma = 500u;
+                uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
+                dpdm_clamp_source_vi(eng, &smv, &sma);
                 if (eng->pwr && eng->pwr->set_vbus_target) {
-                    (void)eng->pwr->set_vbus_target(eng->pwr->ctx, 5000u, 3000u, 15u);
+                    (void)eng->pwr->set_vbus_target(eng->pwr->ctx, smv, sma, slew);
                 }
                 dpdm_reset(eng);
             }
@@ -1065,17 +1101,25 @@ void dpdm_tick(dpdm_engine_t *eng, uint32_t now_ms) {
                 dpdm_reset(eng); break;
             }
             if (eng->hw->read_dpdm_mv && eng->pwr && eng->pwr->set_vbus_target) {
-                uint32_t max_mv = (eng->limits && eng->limits->source_max_mv > 0u) ? eng->limits->source_max_mv : 20000u;
+                uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
+                uint32_t tgt_mv = 0u, tgt_ma = 0u;
                 (void)eng->hw->read_dpdm_mv(eng->hw->ctx, &dp_mv, &dm_mv);
-                if (dp_mv > 2500u && dm_mv >= 400u && dm_mv <= 1000u && eng->current_mv != 9000u && max_mv >= 9000u &&
+                if (dp_mv > 2500u && dm_mv >= 400u && dm_mv <= 1000u && eng->current_mv != 9000u &&
                     (eng->src_adv_proto == FASTCHG_PROTO_QC2_0 || eng->src_adv_proto == FASTCHG_PROTO_QC3_0 ||
                      eng->src_adv_proto == FASTCHG_PROTO_QC3_PLUS)) {
-                    eng->current_mv = 9000u;
-                    (void)eng->pwr->set_vbus_target(eng->pwr->ctx, 9000u, 2000u, 15u);
+                    tgt_mv = 9000u; tgt_ma = 2000u;
                 } else if (dp_mv >= 400u && dp_mv <= 1000u && dm_mv >= 400u && dm_mv <= 1000u &&
-                           eng->current_mv != 12000u && eng->src_adv_proto == FASTCHG_PROTO_QC2_0 && max_mv >= 12000u) {
-                    eng->current_mv = 12000u;
-                    (void)eng->pwr->set_vbus_target(eng->pwr->ctx, 12000u, 1500u, 15u);
+                           eng->current_mv != 12000u && eng->src_adv_proto == FASTCHG_PROTO_QC2_0) {
+                    tgt_mv = 12000u; tgt_ma = 1500u;
+                }
+                if (tgt_mv > 0u) {
+                    uint32_t req_mv = tgt_mv;
+                    dpdm_clamp_source_vi(eng, &tgt_mv, &tgt_ma);
+                    if (tgt_mv == req_mv && tgt_ma > 0u &&
+                        eng->pwr->set_vbus_target(eng->pwr->ctx, tgt_mv, tgt_ma, slew) == FASTCHG_OK) {
+                        eng->current_mv = (uint16_t)tgt_mv;
+                        eng->current_ma = (uint16_t)tgt_ma;
+                    }
                 }
             }
             break;
@@ -1133,9 +1177,10 @@ void dpdm_tick(dpdm_engine_t *eng, uint32_t now_ms) {
                     else if (dp_mv >= 2700u && dm_mv >= 2700u) { tgt_mv = 20000u; }
                     else if (dp_mv >= 400u && dp_mv <= 800u && dm_mv < 300u) { tgt_mv = 5000u; }
                     if (tgt_mv > 0u) {
+                        uint32_t req_mv = tgt_mv;
                         uint32_t tgt_ma = 3000u;
                         dpdm_clamp_source_vi(eng, &tgt_mv, &tgt_ma);
-                        if (tgt_mv != eng->current_mv) {
+                        if (tgt_mv == req_mv && tgt_ma > 0u && tgt_mv != eng->current_mv) {
                             uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
                             if (!eng->pwr || !eng->pwr->set_vbus_target ||
                                 eng->pwr->set_vbus_target(eng->pwr->ctx, tgt_mv, tgt_ma, slew) == FASTCHG_OK) {
