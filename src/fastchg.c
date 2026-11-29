@@ -282,12 +282,14 @@ uint32_t fastchg_next_wakeup_ms(const fastchg_ctx_t *ctx, uint32_t now_ms) {
             next = min_u32(next, rem_ms(now_ms, ctx->pe.dyn_ramp.last_step_ms, ctx->pe.dyn_ramp.interval_ms));
         }
         if ((ctx->pe.flags & PE_FLAG_PPS) != 0u) {
-            next = min_u32(next, rem_ms(now_ms, ctx->pe.pps_hb_ts_ms, PD_T_PPS_REQUEST_MS));
+            uint32_t pps_p = (ctx->pe.prl.prole == FASTCHG_ROLE_SOURCE) ? PD_T_PPS_TIMEOUT_MS : PD_T_PPS_REQUEST_MS;
+            next = min_u32(next, rem_ms(now_ms, ctx->pe.pps_hb_ts_ms, pps_p));
         }
 #endif
 #if FASTCHG_ENABLE_PD_EPR
         if ((ctx->pe.flags & PE_FLAG_EPR) != 0u) {
-            next = min_u32(next, rem_ms(now_ms, ctx->pe.epr_hb_ts_ms, PD_T_EPR_KEEPALIVE_MS));
+            uint32_t epr_p = (ctx->pe.prl.prole == FASTCHG_ROLE_SOURCE) ? PD_T_EPR_SRC_TIMEOUT_MS : PD_T_EPR_KEEPALIVE_MS;
+            next = min_u32(next, rem_ms(now_ms, ctx->pe.epr_hb_ts_ms, epr_p));
         }
 #endif
     }

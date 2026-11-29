@@ -18,7 +18,8 @@ int main(void) {
     static fastchg_ctx_t fc;
     uint32_t rng = 0x20261129u;
     uint32_t i, pd_cases = 0u, ufcs_cases = 0u;
-    uint8_t buf[64] = { 0u };
+    uint8_t buf[64];
+    memset(buf, 0, sizeof(buf));
 
     sim_env_init(&env, &fc, TYPEC_PORT_DRP);
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);

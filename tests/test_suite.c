@@ -821,8 +821,8 @@ static void test_otg_source_supplement(void) {
           "BC 1.2 DCP Source mirrors 0.6V onto D- when D+ in 0.4-0.8V");
     env.now_ms += 1300u;
     fastchg_poll(&fc, env.now_ms);
-    CHECK(env.dut_dm_mv == 0 && fc.dpdm.state == DPDM_STATE_SRC_QC_READY,
-          "After 1.25s hold, Source pulls D- to 0V and enters QC Ready");
+    CHECK(env.dut_dp_mv == -1 && env.dut_dm_mv == 0 && fc.dpdm.state == DPDM_STATE_SRC_QC_READY,
+          "After 1.25s hold, Source releases D+ Hi-Z, pulls D- to 0V, and enters QC Ready");
     env.peer_dp_mv = 3300u; env.peer_dm_mv = 600u; fastchg_poll(&fc, env.now_ms);
     CHECK(fc.dpdm.current_mv == 9000u, "QC 2.0 Source decodes (3.3V, 0.6V) -> 9.0V");
     env.peer_dp_mv = 600u; env.peer_dm_mv = 600u; fastchg_poll(&fc, env.now_ms);
@@ -900,6 +900,35 @@ static void test_otg_source_supplement(void) {
     CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && fc.pe.prl.prole == FASTCHG_ROLE_SINK &&
           !env.fet_on && !env.local_power_locked && !fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_SOURCE),
           "PR_Swap Source->Sink opens FET, unlocks local power, clears SOURCE lock");
+
+    /* 6. EPR Source KeepAlive RX refreshes epr_hb_ts_ms (no false Hard Reset) & missing KA triggers Hard Reset */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
+    fc.pe.state = PE_SRC_READY;
+    fc.pe.flags |= (PE_FLAG_EPR | PE_FLAG_PPS);
+    fc.pe.epr_hb_ts_ms = env.now_ms;
+    fc.pe.pps_hb_ts_ms = env.now_ms;
+    CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) == PD_T_EPR_SRC_TIMEOUT_MS,
+          "Source STOP-mode wakeup uses 500ms EPR Source watchdog period");
+    fc.pe.flags &= (uint8_t)(~PE_FLAG_EPR);
+    CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) == PD_T_PPS_TIMEOUT_MS,
+          "Source STOP-mode wakeup uses 15000ms PPS Source watchdog period");
+    fc.pe.flags = (uint8_t)((fc.pe.flags & ~PE_FLAG_PPS) | PE_FLAG_EPR);
+    env.hard_reset_sent = false;
+    env.now_ms += 300u;
+    {
+        uint8_t ka[2] = { PD_ECDB_EPR_KEEPALIVE, 0u };
+        sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_EXTENDED_CTRL, ka, 2u);
+    }
+    env.now_ms += 250u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(!env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) != 0u,
+          "EPR Source KeepAlive RX refreshes watchdog and prevents false Hard Reset");
+    env.now_ms += 300u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) == 0u,
+          "Missing EPR KeepAlive for >=500ms triggers Source Hard Reset");
 }
 
 int main(void) {

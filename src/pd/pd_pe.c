@@ -172,6 +172,10 @@ static void pe_on_prl_rx(void *owner, const pd_prl_msg_t *msg) {
 
     if (pd_ext_handle_rx(&pe->ext, &pe->prl, msg, pe->peer_pdos, &pe->peer_pdo_count)) {
 #if FASTCHG_ENABLE_PD_EPR
+        if (msg->is_extended && mtype == PD_EXT_EXTENDED_CTRL && msg->data_len >= 2u &&
+            (msg->data[0] == PD_ECDB_EPR_KEEPALIVE || msg->data[0] == PD_ECDB_EPR_KEEPALIVE_ACK)) {
+            pe->epr_hb_ts_ms = now;
+        }
         if (msg->is_extended && mtype == PD_EXT_EPR_SRC_CAP) {
             pe->flags |= PE_FLAG_EPR;
             pe->epr_hb_ts_ms = now;
@@ -456,8 +460,6 @@ void pd_pe_on_attach(pd_pe_t *pe, fastchg_power_role_t role, fastchg_cc_pin_t po
     if (role == FASTCHG_ROLE_SOURCE) {
         pd_prl_set_roles(&pe->prl, FASTCHG_ROLE_SOURCE, FASTCHG_DATA_DFP, PD_SPEC_REV_3_X);
         pe->flags |= PE_FLAG_VCONN;
-#if FASTCHG_ENABLE_PD_SOURCE
-#endif
         pe->pps_hb_ts_ms = now; pe->epr_hb_ts_ms = now;
         if (pe->interlock) { fastchg_interlock_set(pe->interlock, FASTCHG_LOCK_SOURCE); }
         if (pe->pwr && pe->pwr->lock_local_power) { (void)pe->pwr->lock_local_power(pe->pwr->ctx, true); }

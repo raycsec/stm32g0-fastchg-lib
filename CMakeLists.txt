@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libfastchg-g0 VERSION 0.1.3 LANGUAGES C)
+project(libfastchg-g0 VERSION 0.1.4 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -268,6 +268,18 @@ if(FASTCHG_BUILD_TESTS)
     target_compile_definitions(fastchg_fuzz_pd_ufcs PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
     target_compile_options(fastchg_fuzz_pd_ufcs PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME fuzz_pd_ufcs_suite COMMAND fastchg_fuzz_pd_ufcs)
+    add_executable(fastchg_test_scenarios
+        tests/sim_env.c
+        tests/test_scenarios.c
+        port/stm32g0b1/pd_phy_g0b1.c
+        port/stm32g0b1/dpdm_hw_g0b1.c
+        port/stm32g0b1/crc_hw_g0b1.c
+    )
+    target_link_libraries(fastchg_test_scenarios PRIVATE fastchg::core)
+    target_include_directories(fastchg_test_scenarios PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/port/stm32g0b1 ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(fastchg_test_scenarios PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
+    target_compile_options(fastchg_test_scenarios PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME real_world_scenarios_and_boundaries COMMAND fastchg_test_scenarios)
 endif()
 
 option(FASTCHG_BUILD_EXAMPLES "Build compilable example programs" ON)

@@ -48,9 +48,9 @@ Measured with `gcc 12.2.0` (`-std=c99 -Wall -Wextra -Wpedantic -Werror -Os -ffun
 
 | Profile | Core `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A: Minimal PD-Sink-Only | `20,131 B` | `0 B` | `0 B` | `1,136 B` |
-| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `44,724 B` | `0 B` | `0 B` | `1,760 B` |
-| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `56,575 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile A: Minimal PD-Sink-Only | `20,191 B` | `0 B` | `0 B` | `1,136 B` |
+| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `44,800 B` | `0 B` | `0 B` | `1,760 B` |
+| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `56,698 B` | `0 B` | `0 B` | `1,808 B` |
 
 ## 4. Integration Steps
 

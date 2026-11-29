@@ -48,9 +48,9 @@ docs/               规范与寄存器核验矩阵、架构说明与移植文档
 
 | 配置 Profile | 核心 `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A：极简 PD-Sink-Only | `20,131 B` | `0 B` | `0 B` | `1,136 B` |
-| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `44,724 B` | `0 B` | `0 B` | `1,760 B` |
-| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `56,575 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile A：极简 PD-Sink-Only | `20,191 B` | `0 B` | `0 B` | `1,136 B` |
+| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `44,800 B` | `0 B` | `0 B` | `1,760 B` |
+| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `56,698 B` | `0 B` | `0 B` | `1,808 B` |
 
 ## 4. 项目集成步骤
 

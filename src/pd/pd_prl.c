@@ -80,14 +80,14 @@ static uint32_t prl_now(const pd_prl_t *prl) {
 
 static fastchg_err_t prl_tx_raw(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *buf, uint16_t len, bool expect_gcrc) {
     fastchg_err_t err;
-    uint16_t i;
     if (!prl || !buf || len == 0u || len > FASTCHG_PD_MAX_RAW_LEN ||
         !prl->ucpd || !prl->ucpd->tx_packet) {
         return FASTCHG_ERR_INVALID_ARG;
     }
     memset(prl->tx_raw_buf, 0, sizeof(prl->tx_raw_buf));
-    for (i = 0u; i < len; ++i) {
-        prl->tx_raw_buf[i] = buf[i];
+    {
+        uint16_t i;
+        for (i = 0u; i < len; ++i) { prl->tx_raw_buf[i] = buf[i]; }
     }
     prl->tx_last_sop = sop;
     prl->tx_last_len = len;
@@ -118,7 +118,7 @@ static fastchg_err_t prl_send_goodcrc(pd_prl_t *prl, fastchg_sop_t sop, uint8_t 
 }
 
 static fastchg_err_t prl_send_ext_chunk(pd_prl_t *prl, uint8_t chunk_num) {
-    uint8_t raw[FASTCHG_PD_MAX_RAW_LEN] = { 0u };
+    uint8_t raw[FASTCHG_PD_MAX_RAW_LEN];
     uint16_t rem, clen, hdr, ehdr;
     uint8_t ndo;
     uint8_t idx = sop_idx(prl->chunk_sop);
@@ -237,7 +237,7 @@ fastchg_err_t pd_prl_send_ctrl(pd_prl_t *prl, fastchg_sop_t sop, uint8_t ctrl_ty
 
 fastchg_err_t pd_prl_send_data(pd_prl_t *prl, fastchg_sop_t sop, uint8_t data_type,
                                const uint32_t *objs, uint8_t ndo) {
-    uint8_t raw[FASTCHG_PD_MAX_RAW_LEN] = { 0u };
+    uint8_t raw[FASTCHG_PD_MAX_RAW_LEN];
     uint8_t idx, prole, drole, i;
     memset(raw, 0, sizeof(raw));
     if (!prl || !objs || ndo == 0u || ndo > 7u) { return FASTCHG_ERR_INVALID_ARG; }
