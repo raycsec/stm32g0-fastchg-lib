@@ -5,12 +5,18 @@
 #if FASTCHG_USE_HW_CRC
 
 static void g0b1_crc_enable_clk(void) {
-    G0B1_RCC->AHBENR |= (1u << 12); /* CRCEN */
+    if ((G0B1_RCC->AHBENR & (1u << 12)) == 0u) { G0B1_RCC->AHBENR |= (1u << 12); (void)G0B1_RCC->AHBENR; } /* CRCEN */
+    (void)G0B1_RCC->AHBENR;         /* RM0444 §5.2.15 2-AHB-cycle readback barrier */
 }
 
+/* Note: STM32 hardware CRC peripheral is not reentrant across ISR/main; call from main context only. */
 uint8_t fastchg_crc8_custom(uint8_t poly, uint8_t init, const uint8_t *data, size_t len) {
     size_t i;
     if (!data) { return init; }
+    /* RM0444 §14.4.5: STM32 CRC_POL only supports odd polynomials; fall back to SW for even */
+    if ((poly & 1u) == 0u) {
+        return fastchg_crc8_sw(poly, init, data, len);
+    }
     g0b1_crc_enable_clk();
     G0B1_CRC->POL = (uint32_t)poly;
     G0B1_CRC->INIT = (uint32_t)init;

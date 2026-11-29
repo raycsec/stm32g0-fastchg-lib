@@ -13,7 +13,8 @@
 | USB PD 扩展与 VDM（14 项：`BCDB`、`BSDO`、`ADO`、`SDB`、`PPSSDB`、`SIDO`、`SCEDB`、`SKEDB`、`MIDB`、`RMDO`、`CCDB`、`CIDB`、260 B `VDEDB`、`Security`/`FW_Update`、`SOP'`/`SOP''` E-Marker） | Responder / Requester | `PD_EXT_MSGS`、`PD_EXT_BATTERY`、`PD_EXT_STATUS`、`PD_EXT_CAPS_INFO`、`PD_EXT_VDEDB`、`PD_EXT_SEC_FW`、`PD_EMARKER`、`PD_SVDM` | `UCPD1` + `DMA1` |
 | Qualcomm QC 2.0 / 3.0 / 3+ 与 QC 4–5+ / Samsung SFC 2.0 | Sink / Source | `FASTCHG_ENABLE_QC`、`QC2`、`QC3`、`PD_PPS` | `DAC1`、`ADC1`、`TIM3` |
 | UFCS 1.0 / 2.0（115200 bps、CRC-8 `0x29`、40 W 免鉴权、>40 W 鉴权、反向充电） | Sink / Source | `FASTCHG_ENABLE_UFCS`、`UFCS_AUTH`、`UFCS_INFO`、`UFCS_SOURCE` | `USART3` + `DMA1`（54/55）、`CRC` |
-| BC 1.2（SDP/CDP/DCP）、Apple 2.4 A、Samsung 2 A、AFC、FCP、MTK PE+ 1.1 / 2.0 | Sink / Source | `BC12_LEGACY`、`APPLE_SAMSUNG_2A`、`AFC`、`FCP`、`MTK_PE11`、`MTK_PE20` | `DAC1`、`COMP1–3`、`ADC1`、`TIM3`、`CH442E` |
+| BC 1.2（SDP/CDP/DCP）、Apple 2.4 A、Samsung 2 A | Sink / Source | `BC12_LEGACY`、`APPLE_SAMSUNG_2A` | `DAC1`、`COMP1/2`、`ADC1`、`TIM3`、`CH442E` |
+| Samsung AFC、Huawei FCP、MTK PE+ 1.1 / 2.0 | Sink | `AFC`、`FCP`、`MTK_PE11`、`MTK_PE20` | `DAC1`、`ADC1`、`TIM3`、`CH442E` |
 | 私有协议引擎：小米 VDM (`0x2717`)、OPPO VOOC/SuperVOOC、vivo FlashCharge、华为 SCP | Sink | `XIAOMI`/`XIAOMI_AUTH`、`VOOC`/`VOOC_SUPERVOOC`、`VIVO`/`VIVO_AUTH`、`SCP`/`SCP_HV` | `UCPD1` / `USART3` / `TIM3` / `CRC` |
 | 系统与诊断：无锁 SPSC ISR 队列、`fastchg_next_wakeup_ms()`、统一档位、Source 播发、报文观察器、追踪钩子、插件 API、扫描器、策略 | 应用 / 系统 | `WIRE_OBSERVER`、`PLUGIN_API`、`SCANNER`、`POLICY`、`TRACE` | 平台无关 |
 
@@ -48,9 +49,9 @@ docs/               规范与寄存器核验矩阵、架构说明与移植文档
 
 | 配置 Profile | 核心 `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A：极简 PD-Sink-Only | `20,191 B` | `0 B` | `0 B` | `1,136 B` |
-| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `44,800 B` | `0 B` | `0 B` | `1,760 B` |
-| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `56,705 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile A：极简 PD-Sink-Only | `19,961 B` | `0 B` | `0 B` | `1,152 B` |
+| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `49,114 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `65,671 B` | `0 B` | `0 B` | `1,864 B` |
 
 ## 4. 项目集成步骤
 
@@ -108,18 +109,18 @@ void app_loop(void) {
 | 外设 | 引脚 / 基址 | 配置与 DMA | 勘误与电气要求 |
 |---|---|---|---|
 | `UCPD1` | `PA8`（CC1）、`PB15`（CC2）、`0x4000A000` | HSI16：`PSC=0`、`HBITCLKDIV=26`、`TRANSWIN=7`、`IFRGAP=15`；`DMAMUX1` RX=`58`、TX=`59` | **ES0548 §2.17.1**：TX DMA 高优先级 + `TXUND` 恢复；初始化后置位 `SYSCFG_CFGR1.UCPD1_STROBE`（bit 9）；外部 CC 加 `<= 24 V` ESD/OVP 钳位 |
-| `CRC` | `0x40023000` | 可编程多项式（UFCS CRC-8 `0x29`、CRC-16、CRC-32）+ 位反转 | 驱动 `364 B`；软回退位于 `src/crc_sw.c` |
-| `USART3` | 单线半双工 | 115200 bps 8N1；`DMAMUX1` RX=`54`、TX=`55` | DMA 驱动 UFCS / SCP 帧收发 |
-| `ADC1` + AWD | VBUS / IBUS / D+ / D- / 温度 | 硬件过采样 + AWD1–3；`DMAMUX1`=`5` | **ES0548 §2.6.2**：修改 `ADC_CFGR1`/`CFGR2` 前必须确保 `ADEN=0` |
-| `DMA1` / `DMAMUX1` | Ch1–Ch6 | 静态通道路由 | **ES0548 §2.5.4**：重配前先失能 DMA 通道并将 `DMAREQ_ID` 清零 |
-| `DAC1` + `COMP1–3` + `TIM3` | `PA4`/`PA5`（DAC OUT1/2） | D+/D- 偏置、1.2 V 比较切片、`TIM_BKIN` 硬件刹车 | 硬件级关断，不依赖 CPU 响应延迟 |
+| `CRC` | `0x40023000` | 可编程多项式（UFCS CRC-8 `0x29`、CRC-16、CRC-32）+ 位反转 | 驱动 `436 B`；软回退位于 `src/crc_sw.c` |
+| `USART3` | `PA5`（AF4、开漏、`HDSEL=1`） | 115200 bps 8N1；`DMAMUX1` RX=`54`、TX=`55` | DMA 驱动 UFCS 帧收发（SCP/VOOC 走板级单线/位操作钩子） |
+| `ADC1` + AWD | `PA0`/`PA2`/`PA4`/`PA5`（VBUS / IBUS / D+ / D-） | 16x 硬件过采样 + `AWD1`/`AWD2`；`DMAMUX1`=`5` | **ES0548 §2.6.2**：修改 `ADC_CFGR1`/`CFGR2` 前必须确保 `ADEN=0` |
+| `DMA1` / `DMAMUX1` | Ch1–Ch5 | 静态通道路由（ADC1 / USART3 / UCPD1） | **ES0548 §2.5.4**：重配前先失能 DMA 通道并将 `DMAREQ_ID` 清零 |
+| `DAC1` + `COMP1/2` + `TIM1/2/3` | `PA4`/`PA5`（DAC）、`PA1`/`PA3`（COMP）、`PB0`/`PB1`（`CH442E`） | D+/D- 偏置、1.2 V 比较切片、`TIM1_BKIN` 硬件刹车 | 硬件级关断，不依赖 CPU 响应延迟 |
 | `CH442E` | GPIO SEL | `CH0` = MCU、`CH1` = USB 2.0 Hub | 与活跃 D+/D- 协议及 USB SOF 互锁 |
 
 ### 电气安全检查清单
 1. **抗环路锁电、抗倒灌与 `vSafe0V` 275 ms 泄放**：Source 接入时先调用 `lock_local_power(true)` 再建立 `vSafe5V`，拔出泄放至 `vSafe0V`（`275 ms` 内 `<= 800 mV`）后调用 `lock_local_power(false)` 恢复外部供电优先。调用 `fastchg_source_set_power_budget(ctx, max_mw, active_slots_mask)` 可在 50 W / 100 W / 140 W+ EPR/AVS/PPS 档位间动态切换，并在放电中掉电降额时不断电退出 EPR。开启 Source VBUS FET 前调用 `fastchg_interlock_check_source_fet_enable(&g_fc.interlock, port_vbus_mv, sink_path_active)`（拦截 `> 800 mV`、Sink 通路活跃或 `FAULT_OVP` 锁存）。拔出时在 `pwr->set_vbus_bleed(true)` 接入泄放回路，保证 `275 ms` 内 VBUS 降至 `< 0.8 V`。
 2. **E-Marker 3 A / 5 A 与 20 V / 50 V EPR 门控**：未完成 `SOP'` E-Marker 认证前，请求 `> 3000 mA` 返回 `FASTCHG_ERR_CABLE_LIMIT`，请求 `> 20000 mV` 返回 `FASTCHG_ERR_INTERLOCK`。
 3. **`CH442E` 切换**：USB 枚举前先调用 `fastchg_api_dpdm_reset()` 再调用 `fastchg_api_switch_mux_to_hub()`。检测到 USB SOF 时拒绝 D+/D- 高压注入并返回 `FASTCHG_ERR_INTERLOCK`。
-4. **PD 优先 QC 互斥与 Source 看门狗**：USB-PD 收到 `GoodCRC` 后立即通过 `FASTCHG_LOCK_PD_ACTIVE` 锁死 D+/D- BC 1.2 DCP（0.6 V 镜像）与 QC 2.0/3.0/3+（1.25 s 保持）源端状态机。在 `fastchg_next_wakeup_ms()` 到期前调用 `fastchg_poll()`，保证 `tPPSRequest`（`<= 8 s`）、Source 端 `15 s` `tPPSTimeout` Hard Reset 看门狗及 EPR KeepAlive（`<= 300 ms` / `500 ms` 源端看门狗）正常触发。
+4. **PD 优先 QC 互斥与 Source 看门狗**：USB-PD 收到 `GoodCRC` 后立即通过 `FASTCHG_LOCK_PD_ACTIVE` 锁死 D+/D- BC 1.2 DCP（0.6 V 镜像）与 QC 2.0/3.0/3+（1.25 s 保持）源端状态机。在 `fastchg_next_wakeup_ms()` 到期前调用 `fastchg_poll()`，保证 `tPPSRequest`（`<= 8 s`）、Source 端 `15 s` `tPPSTimeout` Hard Reset 看门狗及 EPR KeepAlive（`<= 300 ms` Sink / `750 ms` 源端看门狗）正常触发。
 5. **互锁错误处理**：`FASTCHG_ERR_INTERLOCK` 排查 `g_fc.interlock.last_violation_mask`；`FASTCHG_ERR_HW_FAULT` 断开 VBUS FET，遥测恢复安全后调用 `fastchg_api_set_fault_latch(&g_fc, false)` 解除。
 
 ## 7. 构建、测试与协议
@@ -128,6 +129,8 @@ void app_loop(void) {
 make clean && make all && make test
 make asan
 make analyzer
+make hw_crc_test         # FASTCHG_USE_HW_CRC=1 静态库链接与 123 项扩展测试
+make non_sim_port        # 裸机非 SIM_MMIO STM32G0B1 移植层编译核验
 make stripped_size
 make profile_matrix
 make negative_interlocks

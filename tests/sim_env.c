@@ -27,7 +27,8 @@ void sim_peer_send_ctrl(sim_env_t *env, fastchg_sop_t sop, uint8_t type) {
 }
 
 void sim_peer_send_data(sim_env_t *env, fastchg_sop_t sop, uint8_t type, const uint32_t *objs, uint8_t ndo) {
-    uint8_t raw[FASTCHG_PD_MAX_RAW_LEN];
+    uint8_t raw[FASTCHG_PD_MAX_RAW_LEN + 4u];
+    if (!env || !objs || ndo > 7u) { return; }
     uint8_t idx = sim_sop_idx(sop);
     uint16_t hdr = pd_hdr_make(type, 1u, PD_SPEC_REV_3_X, 1u, env->peer_msg_id[idx], ndo, 0u);
     uint8_t i;
@@ -82,18 +83,18 @@ static void sim_handle_cable_tx(sim_env_t *env, fastchg_sop_t sop, uint16_t hdr,
             uint8_t ptype = env->cable_is_active ? 4u : 3u;
             uint32_t cur = env->cable_is_5a_epr ? 2u : 1u;
             uint32_t vmax = env->cable_is_5a_epr ? 3u : 0u;
-            resp[0] = pd_svdm_hdr(PD_SID_USB_PD, 2u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
+            resp[0] = pd_svdm_hdr(PD_SID_USB_PD, 1u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
             resp[1] = ((uint32_t)ptype << 27) | 0x291Au;
             resp[2] = 0x12345678u;
             resp[3] = (0x8801u << 16) | 0x0100u;
-            resp[4] = (2u << 21) | (2u << 13) | (vmax << 9) | (cur << 5) | 3u;
-            resp[5] = (1u << 16);
+            resp[4] = (2u << 21) | (env->cable_is_5a_epr ? (1u << 17) : 0u) | (2u << 13) | (vmax << 9) | (cur << 5) | 3u;
+            resp[5] = (1u << 9);
             sim_peer_send_data(env, sop, PD_DATA_VDM, resp, env->cable_is_active ? 6u : 5u);
         } else if (cmd == PD_VDM_CMD_DISCOVER_SVIDS) {
-            uint32_t resp[2] = { pd_svdm_hdr(PD_SID_USB_PD, 2u, 0u, PD_VDM_CMDTYPE_ACK, cmd), (0xFF01u << 16) };
+            uint32_t resp[2] = { pd_svdm_hdr(PD_SID_USB_PD, 1u, 0u, PD_VDM_CMDTYPE_ACK, cmd), (0xFF01u << 16) };
             sim_peer_send_data(env, sop, PD_DATA_VDM, resp, 2u);
         } else if (cmd == PD_VDM_CMD_DISCOVER_MODES) {
-            uint32_t resp[2] = { pd_svdm_hdr(0xFF01u, 2u, 0u, PD_VDM_CMDTYPE_ACK, cmd), 0x00000045u };
+            uint32_t resp[2] = { pd_svdm_hdr(0xFF01u, 1u, 0u, PD_VDM_CMDTYPE_ACK, cmd), 0x00000045u };
             sim_peer_send_data(env, sop, PD_DATA_VDM, resp, 2u);
         }
     } else if (!is_ext && mtype == PD_CTRL_GET_REVISION) {
@@ -207,8 +208,12 @@ static fastchg_err_t sim_ucpd_tx_packet(void *ctx, fastchg_sop_t sop, const uint
     if (!is_ext && ndo == 0u) {
         if (mtype == PD_CTRL_DR_SWAP || mtype == PD_CTRL_PR_SWAP ||
             mtype == PD_CTRL_VCONN_SWAP || mtype == PD_CTRL_FR_SWAP) {
-            sim_peer_send_ctrl(env, FASTCHG_SOP, env->peer_reject_next ? PD_CTRL_REJECT : PD_CTRL_ACCEPT);
+            bool rej = env->peer_reject_next;
             env->peer_reject_next = false;
+            sim_peer_send_ctrl(env, FASTCHG_SOP, rej ? PD_CTRL_REJECT : PD_CTRL_ACCEPT);
+            if (!rej && (mtype == PD_CTRL_PR_SWAP || mtype == PD_CTRL_FR_SWAP || mtype == PD_CTRL_VCONN_SWAP)) {
+                sim_peer_send_ctrl(env, FASTCHG_SOP, PD_CTRL_PS_RDY);
+            }
         } else if (mtype == PD_CTRL_GET_REVISION) {
             uint32_t rmdo = pd_rmdo_make(3u, 3u, 1u, 0u);
             sim_peer_send_data(env, FASTCHG_SOP, PD_DATA_REVISION, &rmdo, 1u);
@@ -237,8 +242,13 @@ static fastchg_err_t sim_ucpd_tx_packet(void *ctx, fastchg_sop_t sop, const uint
         if (mtype == PD_DATA_REQUEST || mtype == PD_DATA_EPR_REQUEST) {
             if (env->dut_prl && env->dut_prl->prole == FASTCHG_ROLE_SINK) {
                 env->pps_hb_rx_count++;
-                sim_peer_send_ctrl(env, FASTCHG_SOP, PD_CTRL_ACCEPT);
-                sim_peer_send_ctrl(env, FASTCHG_SOP, PD_CTRL_PS_RDY);
+                if (env->peer_reject_next) {
+                    env->peer_reject_next = false;
+                    sim_peer_send_ctrl(env, FASTCHG_SOP, PD_CTRL_REJECT);
+                } else {
+                    sim_peer_send_ctrl(env, FASTCHG_SOP, PD_CTRL_ACCEPT);
+                    sim_peer_send_ctrl(env, FASTCHG_SOP, PD_CTRL_PS_RDY);
+                }
             }
         } else if (mtype == PD_DATA_EPR_MODE && len >= 6u) {
             uint32_t mdo = pd_le32_read(&buf[2]);
@@ -302,12 +312,14 @@ static fastchg_err_t sim_dpdm_uart_tx(void *ctx, const uint8_t *buf, uint16_t le
             UFCS_ADDR_SINK, mnum, e->ufcs_ver, UFCS_MTYPE_CTRL, UFCS_CTRL_ACK, NULL, 0u);
     } else if (mtype == UFCS_MTYPE_CTRL && cmd == UFCS_CTRL_GET_OUT_CAP) {
         uint8_t caps[16]; memset(caps, 0, sizeof(caps));
-        caps[0] = (uint8_t)(340u >> 8); caps[1] = (uint8_t)(340u & 0xFFu);
-        caps[2] = (uint8_t)(550u >> 8); caps[3] = (uint8_t)(550u & 0xFFu);
-        caps[4] = 50u; caps[5] = (uint8_t)(300u >> 8); caps[6] = (uint8_t)(300u & 0xFFu);
-        caps[8] = (uint8_t)(550u >> 8); caps[9] = (uint8_t)(550u & 0xFFu);
-        caps[10] = (uint8_t)(1200u >> 8); caps[11] = (uint8_t)(1200u & 0xFFu);
-        caps[12] = 50u; caps[13] = (uint8_t)(400u >> 8); caps[14] = (uint8_t)(400u & 0xFFu);
+        caps[0] = (1u << 4); caps[1] = 50u;
+        caps[2] = (uint8_t)(300u >> 8); caps[3] = (uint8_t)(300u & 0xFFu);
+        caps[4] = (uint8_t)(340u >> 8); caps[5] = (uint8_t)(340u & 0xFFu);
+        caps[6] = (uint8_t)(550u >> 8); caps[7] = (uint8_t)(550u & 0xFFu);
+        caps[8] = (2u << 4); caps[9] = 50u;
+        caps[10] = (uint8_t)(400u >> 8); caps[11] = (uint8_t)(400u & 0xFFu);
+        caps[12] = (uint8_t)(550u >> 8); caps[13] = (uint8_t)(550u & 0xFFu);
+        caps[14] = (uint8_t)(1200u >> 8); caps[15] = (uint8_t)(1200u & 0xFFu);
         e->uart_rx_len = dpdm_ufcs_encode_frame(e->uart_rx_buf, sizeof(e->uart_rx_buf),
             UFCS_ADDR_SINK, mnum, e->ufcs_ver, UFCS_MTYPE_DATA, UFCS_DATA_OUT_CAP, caps, 16u);
     } else if (mtype == UFCS_MTYPE_DATA && cmd == UFCS_DATA_REQUEST) {
@@ -324,9 +336,10 @@ static fastchg_err_t sim_dpdm_uart_tx(void *ctx, const uint8_t *buf, uint16_t le
         uint8_t di[4] = { 0x01u, 0x02u, 0x29u, 0x1Au };
         e->uart_rx_len = dpdm_ufcs_encode_frame(e->uart_rx_buf, sizeof(e->uart_rx_buf),
             UFCS_ADDR_SINK, mnum, e->ufcs_ver, UFCS_MTYPE_DATA, UFCS_DATA_DEV_INFO, di, 4u);
-    } else if (mtype == UFCS_MTYPE_DATA && cmd == UFCS_DATA_VERIFY_REQ && plen >= 8u) {
-        uint8_t sig[8];
-        (void)fastchg_vendor_default_mac(e->mock_vendor_key, pl, 8u, sig, 8u);
+    } else if (mtype == UFCS_MTYPE_DATA && cmd == UFCS_DATA_VERIFY_REQ && plen >= 16u) {
+        uint8_t dom_in[9], sig[8];
+        memcpy(dom_in, pl, 8u); dom_in[8] = (uint8_t)'R';
+        (void)fastchg_vendor_default_mac(e->mock_vendor_key, dom_in, 9u, sig, 8u);
         e->uart_rx_len = dpdm_ufcs_encode_frame(e->uart_rx_buf, sizeof(e->uart_rx_buf),
             UFCS_ADDR_SINK, mnum, e->ufcs_ver, UFCS_MTYPE_DATA, UFCS_DATA_VERIFY_RESP, sig, 8u);
     } else if (mtype == UFCS_MTYPE_CTRL && cmd == UFCS_CTRL_GET_CABLE) {
@@ -455,13 +468,6 @@ static fastchg_err_t sim_fw_cb(void *ctx, const uint8_t *req, uint16_t rlen, uin
     memset(resp, 0xF2u, 8u); *out = 8u; return FASTCHG_OK;
 }
 
-static fastchg_ucpd_hal_t s_ucpd;
-static fastchg_dpdm_hal_t s_dpdm;
-static fastchg_power_ops_t s_pwr;
-static fastchg_mux_ops_t s_mux;
-static fastchg_bms_ops_t s_bms;
-static fastchg_cfg_ops_t s_cfg;
-static fastchg_time_ops_t s_time;
 
 void sim_env_init(sim_env_t *env, fastchg_ctx_t *fc, pd_typec_port_mode_t mode) {
     fastchg_init_t init;
@@ -482,49 +488,50 @@ void sim_env_init(sim_env_t *env, fastchg_ctx_t *fc, pd_typec_port_mode_t mode) 
     env->bats[1].rem_cap_dwh = 600u; env->bats[1].voltage_mv = 8200u;
     strncpy(env->bats[1].serial, "SN-CELL1", sizeof(env->bats[1].serial) - 1u);
 
-    s_time.now_ms = sim_now_ms; s_time.now_us = sim_now_us; s_time.ctx = env;
-    s_ucpd.init = sim_ucpd_init; s_ucpd.set_cc_termination = sim_ucpd_set_cc;
-    s_ucpd.select_cc_polarity = sim_ucpd_sel_cc; s_ucpd.get_cc_state = sim_ucpd_get_cc;
-    s_ucpd.tx_packet = sim_ucpd_tx_packet; s_ucpd.tx_hard_reset = sim_ucpd_tx_hrst;
-    s_ucpd.tx_cable_reset = sim_ucpd_tx_crst; s_ucpd.tx_frs_signal = sim_ucpd_tx_frs;
-    s_ucpd.enable_rx = sim_ucpd_en_rx; s_ucpd.set_bist_carrier = sim_ucpd_bist; s_ucpd.ctx = env;
+    env->hal_time.now_ms = sim_now_ms; env->hal_time.now_us = sim_now_us; env->hal_time.ctx = env;
+    env->hal_ucpd.init = sim_ucpd_init; env->hal_ucpd.set_cc_termination = sim_ucpd_set_cc;
+    env->hal_ucpd.select_cc_polarity = sim_ucpd_sel_cc; env->hal_ucpd.get_cc_state = sim_ucpd_get_cc;
+    env->hal_ucpd.tx_packet = sim_ucpd_tx_packet; env->hal_ucpd.tx_hard_reset = sim_ucpd_tx_hrst;
+    env->hal_ucpd.tx_cable_reset = sim_ucpd_tx_crst; env->hal_ucpd.tx_frs_signal = sim_ucpd_tx_frs;
+    env->hal_ucpd.enable_rx = sim_ucpd_en_rx; env->hal_ucpd.set_bist_carrier = sim_ucpd_bist; env->hal_ucpd.ctx = env;
 
-    s_dpdm.set_mode = sim_dpdm_set_mode; s_dpdm.set_dp_mv = sim_dpdm_set_dp;
-    s_dpdm.set_dm_mv = sim_dpdm_set_dm; s_dpdm.read_dpdm_mv = sim_dpdm_read;
-    s_dpdm.set_comp_thresh_mv = sim_dpdm_comp; s_dpdm.qc_pulse = sim_dpdm_qc_pulse;
-    s_dpdm.uart_tx = sim_dpdm_uart_tx; s_dpdm.uart_rx = sim_dpdm_uart_rx;
-    s_dpdm.onewire_xfer = sim_dpdm_onewire; s_dpdm.vooc_xfer_word = sim_dpdm_vooc;
-    s_dpdm.usb_sof_detected = sim_usb_sof; s_dpdm.ctx = env;
+    env->hal_dpdm.set_mode = sim_dpdm_set_mode; env->hal_dpdm.set_dp_mv = sim_dpdm_set_dp;
+    env->hal_dpdm.set_dm_mv = sim_dpdm_set_dm; env->hal_dpdm.read_dpdm_mv = sim_dpdm_read;
+    env->hal_dpdm.set_comp_thresh_mv = sim_dpdm_comp; env->hal_dpdm.qc_pulse = sim_dpdm_qc_pulse;
+    env->hal_dpdm.uart_tx = sim_dpdm_uart_tx; env->hal_dpdm.uart_rx = sim_dpdm_uart_rx;
+    env->hal_dpdm.onewire_xfer = sim_dpdm_onewire; env->hal_dpdm.vooc_xfer_word = sim_dpdm_vooc;
+    env->hal_dpdm.usb_sof_detected = sim_usb_sof; env->hal_dpdm.ctx = env;
 
-    s_pwr.set_vbus_target = sim_pwr_set; s_pwr.set_vbus_fet = sim_pwr_fet;
-    s_pwr.set_vconn = sim_pwr_vconn; s_pwr.set_vbus_bleed = sim_pwr_bleed;
-    s_pwr.pulse_load = sim_pwr_pulse; s_pwr.read_telemetry = sim_pwr_read; s_pwr.lock_local_power = sim_pwr_lock_local; s_pwr.ctx = env;
+    env->hal_pwr.set_vbus_target = sim_pwr_set; env->hal_pwr.set_vbus_fet = sim_pwr_fet;
+    env->hal_pwr.set_vconn = sim_pwr_vconn; env->hal_pwr.set_vbus_bleed = sim_pwr_bleed;
+    env->hal_pwr.pulse_load = sim_pwr_pulse; env->hal_pwr.read_telemetry = sim_pwr_read; env->hal_pwr.lock_local_power = sim_pwr_lock_local; env->hal_pwr.ctx = env;
 
-    s_mux.set_channel = sim_mux_set; s_mux.get_channel = sim_mux_get; s_mux.ctx = env;
-    s_bms.get_battery_count = sim_bms_cnt; s_bms.get_battery_info = sim_bms_info;
-    s_bms.on_vdedb_rx = sim_bms_vdedb_rx; s_bms.get_vdedb_payload = sim_bms_vdedb_get; s_bms.ctx = env;
+    env->hal_mux.set_channel = sim_mux_set; env->hal_mux.get_channel = sim_mux_get; env->hal_mux.ctx = env;
+    env->hal_bms.get_battery_count = sim_bms_cnt; env->hal_bms.get_battery_info = sim_bms_info;
+    env->hal_bms.on_vdedb_rx = sim_bms_vdedb_rx; env->hal_bms.get_vdedb_payload = sim_bms_vdedb_get; env->hal_bms.ctx = env;
 
-    memset(&s_cfg, 0, sizeof(s_cfg));
-    s_cfg.vid = 0x0483u; s_cfg.pid = 0x5740u; s_cfg.xid = 0x00112233u;
-    s_cfg.fw_rev = 0x12u; s_cfg.hw_rev = 0x01u; s_cfg.pdp_w = 65u; s_cfg.max_pdp_w = 100u;
-    s_cfg.country_code = (uint16_t)(((uint16_t)'C' << 8) | (uint16_t)'N');
-    s_cfg.manufacturer_str = "libfastchg-g0";
-    s_cfg.on_security_msg = sim_sec_cb; s_cfg.on_fw_update_msg = sim_fw_cb; s_cfg.ctx = env;
+    memset(&env->hal_cfg, 0, sizeof(env->hal_cfg));
+    env->hal_cfg.vid = 0x0483u; env->hal_cfg.pid = 0x5740u; env->hal_cfg.xid = 0x00112233u;
+    env->hal_cfg.fw_rev = 0x12u; env->hal_cfg.hw_rev = 0x01u; env->hal_cfg.pdp_w = 65u; env->hal_cfg.max_pdp_w = 100u;
+    env->hal_cfg.country_code = (uint16_t)(((uint16_t)'C' << 8) | (uint16_t)'N');
+    env->hal_cfg.manufacturer_str = "libfastchg-g0";
+    env->hal_cfg.on_security_msg = sim_sec_cb; env->hal_cfg.on_fw_update_msg = sim_fw_cb; env->hal_cfg.ctx = env;
 
     memset(&init, 0, sizeof(init));
-    init.ucpd = &s_ucpd; init.dpdm_hw = &s_dpdm; init.pwr = &s_pwr;
-    init.bms = &s_bms; init.cfg = &s_cfg; init.mux = &s_mux;
-    init.time_ops = &s_time; init.port_mode = (uint8_t)mode;
+    init.ucpd = &env->hal_ucpd; init.dpdm_hw = &env->hal_dpdm; init.pwr = &env->hal_pwr;
+    init.bms = &env->hal_bms; init.cfg = &env->hal_cfg; init.mux = &env->hal_mux;
+    init.time_ops = &env->hal_time; init.port_mode = (uint8_t)mode;
 
     (void)fastchg_init(fc, &init);
     env->dut_prl = &fc->pe.prl;
 }
 
 void sim_env_advance_ms(sim_env_t *env, fastchg_ctx_t *fc, uint32_t dt_ms) {
-    uint32_t end = env->now_ms + dt_ms;
-    while (env->now_ms < end) {
-        env->now_ms += 5u;
-        if (env->now_ms > end) { env->now_ms = end; }
+    uint32_t rem = dt_ms;
+    while (rem > 0u) {
+        uint32_t step = (rem > 5u) ? 5u : rem;
+        env->now_ms += step;
+        rem -= step;
         fastchg_tick(fc);
     }
 }

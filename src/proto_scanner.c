@@ -22,13 +22,42 @@ void fastchg_scanner_init(fastchg_scanner_t *sc, void *pe_ptr, void *dpdm_ptr,
 }
 
 static uint8_t proto_rank(fastchg_proto_t p) {
-    static const uint8_t rank_lut[34] = {
-        0u, 10u, 20u, 30u, 65u, 70u, 95u, 90u, 100u, 75u,
-        76u, 80u, 77u, 78u, 5u, 12u, 15u, 25u, 22u, 50u,
-        55u, 60u, 72u, 82u, 45u, 44u, 40u, 42u, 88u, 83u,
-        86u, 85u, 84u, 0u
+    static const uint8_t rank_lut[] = {
+        [FASTCHG_PROTO_NONE]          = 0u,
+        [FASTCHG_PROTO_TYPEC_DEFAULT] = 10u,
+        [FASTCHG_PROTO_TYPEC_1P5A]    = 20u,
+        [FASTCHG_PROTO_TYPEC_3P0A]    = 30u,
+        [FASTCHG_PROTO_PD_2_0]        = 65u,
+        [FASTCHG_PROTO_PD_3_0]        = 70u,
+        [FASTCHG_PROTO_PD_3_1_EPR]    = 95u,
+        [FASTCHG_PROTO_PD_3_2_AVS]    = 90u,
+        [FASTCHG_PROTO_PD_3_3_AVS]    = 100u,
+        [FASTCHG_PROTO_PPS]           = 75u,
+        [FASTCHG_PROTO_QC4_4PLUS]     = 76u,
+        [FASTCHG_PROTO_QC5_5PLUS]     = 80u,
+        [FASTCHG_PROTO_SAMSUNG_SFC]   = 77u,
+        [FASTCHG_PROTO_SAMSUNG_SFC2]  = 78u,
+        [FASTCHG_PROTO_BC12_SDP]      = 5u,
+        [FASTCHG_PROTO_BC12_CDP]      = 12u,
+        [FASTCHG_PROTO_BC12_DCP]      = 15u,
+        [FASTCHG_PROTO_APPLE_2P4A]    = 25u,
+        [FASTCHG_PROTO_SAMSUNG_2A]    = 22u,
+        [FASTCHG_PROTO_QC2_0]         = 50u,
+        [FASTCHG_PROTO_QC3_0]         = 55u,
+        [FASTCHG_PROTO_QC3_PLUS]      = 60u,
+        [FASTCHG_PROTO_UFCS_1_0]      = 72u,
+        [FASTCHG_PROTO_UFCS_2_0]      = 82u,
+        [FASTCHG_PROTO_AFC]           = 45u,
+        [FASTCHG_PROTO_FCP]           = 44u,
+        [FASTCHG_PROTO_MTK_PE_1_1]    = 40u,
+        [FASTCHG_PROTO_MTK_PE_2_0]    = 42u,
+        [FASTCHG_PROTO_XIAOMI_VDM]    = 88u,
+        [FASTCHG_PROTO_OPPO_VOOC]     = 83u,
+        [FASTCHG_PROTO_OPPO_SUPERVOOC]= 86u,
+        [FASTCHG_PROTO_VIVO_FC]       = 85u,
+        [FASTCHG_PROTO_HUAWEI_SCP]    = 84u
     };
-    return ((uint32_t)p < 34u) ? rank_lut[(uint32_t)p] : 0u;
+    return ((uint32_t)p < (uint32_t)sizeof(rank_lut)) ? rank_lut[(uint32_t)p] : 0u;
 }
 
 static void scanner_consider(fastchg_charger_report_t *rep, fastchg_proto_t p, uint32_t mw) {
@@ -41,7 +70,9 @@ static void scanner_consider(fastchg_charger_report_t *rep, fastchg_proto_t p, u
 
 fastchg_err_t fastchg_scanner_run(fastchg_scanner_t *sc, uint32_t now_ms,
                                   fastchg_charger_report_t *out_report) {
+#if FASTCHG_ENABLE_PD || FASTCHG_ENABLE_UFCS
     uint8_t i;
+#endif
     (void)now_ms;
     if (!sc || !out_report) { return FASTCHG_ERR_INVALID_ARG; }
     memset(out_report, 0, sizeof(*out_report));
@@ -57,7 +88,7 @@ fastchg_err_t fastchg_scanner_run(fastchg_scanner_t *sc, uint32_t now_ms,
         out_report->cable = sc->pe->cable;
 #endif
         out_report->peer = sc->pe->ext.peer_info;
-        out_report->pdo_count = sc->pe->peer_pdo_count;
+        out_report->pdo_count = (sc->pe->peer_pdo_count > FASTCHG_MAX_PDOS) ? FASTCHG_MAX_PDOS : sc->pe->peer_pdo_count;
         for (i = 0; i < sc->pe->peer_pdo_count && i < FASTCHG_MAX_PDOS; ++i) {
             const fastchg_pdo_info_t *p = &sc->pe->peer_pdos[i];
             uint32_t mw = (uint32_t)p->pdp_w * 1000u;
@@ -79,6 +110,9 @@ fastchg_err_t fastchg_scanner_run(fastchg_scanner_t *sc, uint32_t now_ms,
                 fastchg_proto_t avs_p = (sc->pe->ext.peer_info.pd_rev_minor >= 3u)
                                             ? FASTCHG_PROTO_PD_3_3_AVS : FASTCHG_PROTO_PD_3_2_AVS;
                 scanner_consider(out_report, avs_p, mw);
+            } else if (p->kind == FASTCHG_PDO_BATTERY || p->kind == FASTCHG_PDO_VARIABLE) {
+                scanner_consider(out_report, (sc->pe->prl.spec_rev >= PD_SPEC_REV_3_X)
+                                             ? FASTCHG_PROTO_PD_3_0 : FASTCHG_PROTO_PD_2_0, mw);
             }
         }
     }
@@ -90,7 +124,7 @@ fastchg_err_t fastchg_scanner_run(fastchg_scanner_t *sc, uint32_t now_ms,
         scanner_consider(out_report, (fastchg_proto_t)sc->dpdm->active_proto, mw);
 #if FASTCHG_ENABLE_UFCS
         if (sc->dpdm->state == DPDM_STATE_UFCS_ACTIVE) {
-            out_report->ufcs_cap_count = sc->dpdm->ov.ufcs.cap_count;
+            out_report->ufcs_cap_count = (sc->dpdm->ov.ufcs.cap_count > FASTCHG_MAX_UFCS_CAPS) ? FASTCHG_MAX_UFCS_CAPS : sc->dpdm->ov.ufcs.cap_count;
             for (i = 0; i < sc->dpdm->ov.ufcs.cap_count && i < FASTCHG_MAX_UFCS_CAPS; ++i) {
                 uint32_t cap_mw = ((uint32_t)sc->dpdm->ov.ufcs.caps[i].max_mv *
                                    (uint32_t)sc->dpdm->ov.ufcs.caps[i].max_ma) / 1000u;
@@ -185,6 +219,25 @@ fastchg_err_t fastchg_scanner_lock_protocol(fastchg_scanner_t *sc, fastchg_proto
             return sc->dpdm ? dpdm_sink_mtk_pe_request(sc->dpdm, target_mv, false) : FASTCHG_ERR_NOT_READY;
         case FASTCHG_PROTO_MTK_PE_2_0:
             return sc->dpdm ? dpdm_sink_mtk_pe_request(sc->dpdm, target_mv, true) : FASTCHG_ERR_NOT_READY;
+#endif
+#if FASTCHG_ENABLE_XIAOMI
+        case FASTCHG_PROTO_XIAOMI_VDM:
+            (void)target_mv; (void)target_ma; return FASTCHG_OK;
+#endif
+#if FASTCHG_ENABLE_VOOC
+        case FASTCHG_PROTO_OPPO_VOOC:
+#if FASTCHG_ENABLE_VOOC_SUPERVOOC
+        case FASTCHG_PROTO_OPPO_SUPERVOOC:
+#endif
+            (void)target_mv; (void)target_ma; return FASTCHG_OK;
+#endif
+#if FASTCHG_ENABLE_VIVO
+        case FASTCHG_PROTO_VIVO_FC:
+            (void)target_mv; (void)target_ma; return FASTCHG_OK;
+#endif
+#if FASTCHG_ENABLE_SCP
+        case FASTCHG_PROTO_HUAWEI_SCP:
+            (void)target_mv; (void)target_ma; return FASTCHG_OK;
 #endif
         default:
             (void)target_mv; (void)target_ma;

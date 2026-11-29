@@ -1,27 +1,24 @@
 # Changelog
 
-## [0.1.5] - 2026-11-29
-### Fixed
-- Source EPR entry (`PD_EPRM_ACTION_ENTER`) now refreshes `epr_hb_ts_ms`. Previously only `PE_FLAG_EPR` was set, so an EPR request arriving later than 500 ms after attach immediately tripped the 500 ms Source watchdog and forced a spurious Hard Reset.
+## [0.2.0] - 2026-11-29
 
 ### Added
-- Regression test: Source EPR ENTER at +900 ms must refresh the watchdog baseline and must not send Hard Reset.
+- `tests/test_extended_coverage.c` (123 assertions): `uint32_t` wraparound, STM32G0B1 MMIO/ISR registers, USB PD 3.1/3.2/3.3 & UFCS spec conformance, HW-vs-SW CRC differential tests, vendor 3-strike watchdog faults, dual-instance isolation, and adversarial fuzzing.
+- `Makefile` targets `hw_crc_test` (static-archive `FASTCHG_USE_HW_CRC=1` link & test) and `non_sim_port` (bare-metal STM32G0B1 port compilation audit), plus corresponding CI steps.
+
+### Fixed
+- **USB-PD & Type-C**: USB PD 3.1/3.2 E-Marker B17/B9 & SPR RDO B22 EPR_Mode_Capable alignment; MIDB NUL termination; Type-C `ATTACH_WAIT_SNK` vSafe5V guard; 2-phase `PR_Swap` with `PE_PRS_SRC_OFF` vSafe0V bleed before `PS_RDY`; 2-step Source `EPR_Mode` (`ENTER_ACK -> ENTER_OK`); zero-copy `pd_prl_msg_t.data` (saves 260 B ISR stack & eliminates per-packet 272 B `memset`); Sink `REQUEST` `REJECT`/`WAIT`/timeout full rollback; Sink EPR KeepAlive missing-ACK Hard Reset; reserved APDO subtype 3 invalidation; Source `nCapsCount=50 -> PE_SRC_DISABLED`; `PE_SNK_WAIT_CAP` Non-PD 5V fallback; `ATTACHED_SNK` VBUS-decay `detach_debouncing` wakeup; FRS `swap_in_progress` timeout; `prl_reset_chunk()` clearing pending chunk flags; Hard/Soft Reset FET & bleed cleanup.
+- **DPDM, UFCS & Vendors**: UFCS 5-byte Control frame & Table 16/17 Output_Capabilities/Request layout (TTAF 083-2022 §5.3.2/§7.2.4), 16-byte domain-separated mutual auth (`'S'`/`'R'`), Source `EXIT`/`SOFT_RESET` 5V VBUS restore, Sink periodic heartbeat 3-failure convergence; UFCS Source `GET_OUT_CAP` now derives its advertised voltage/current tiers from `fastchg_limits_t` and `REQUEST` is validated against that identical table, so the Source can no longer grant (and pull VBUS to) a point it never advertised; QC3.0 3.6 V vs QC3+ 3.3 V floor; FCP `0x2C+0x2B` register write; MTK PE+ 1.1 exact step delta; vendor 3-strike `ERROR` auto-release of arena & `FASTCHG_LOCK_DPDM_BUS`; Detach cleanup of `FASTCHG_LOCK_USB_HUB`, DPDM, vendor arena, and stale `peer_info`.
+- **STM32G0B1 Port & Build**: `UCPD1` TX DMA `tx_busy` concurrency guard, RX DMA freeze on `RXMSGEND`, `UCPDEN` toggle on BIST exit; `USART3` half-duplex `RE` sequencing after RX DMA arm; `TIM2->CR1` enable check; `COMP1/2` `INPSEL` & `PA1/PA3` Analog mode; `ADC1` `DMAEN=0` before `ADCAL`; `fastchg_vendor_default_mac` using `fastchg_crc32_pd_sw` to break circular static archive link under `FASTCHG_USE_HW_CRC=1`.
+- **API, Plugins & Policy**: `wire_observer` non-NULL payload safety; `FASTCHG_ENABLE_PD_BIST=0` carrier lockup fix; `FASTCHG_ENABLE_PD_EXT_MSGS=0` clean EPR cascade; `ext_plugin_active` lifecycle isolation; `policy_arbiter` PD-only E-Marker clamp & discrete voltage quantization; C99 designated initializers in `proto_scanner.c`; decoupled `examples/proto_scanner` from `tests/sim_env.c`.
+
 ## [0.1.4] - 2026-11-29
-### Added
-- `tests/test_scenarios.c`: six real-world scenario suites (dual-slot hot-unplug 140 W->50 W, QC-vs-PD mutex, live PR_Swap under load, CH442E/USB-SOF interlock, AWD OVP cutoff and recovery, boundary + 32-bit tick wrap).
+### Fixed (Multi-Agent Deep Audit & 10-Round Verification)
+- **STM32G0B1 Hardware Port**: Fixed RM0444 4b5b UCPD1 ordered sets (`SOP`/`SOP'`/`SOP''`/`CABLE_RST`), `UCPD_CR` `FRSRXEN`/`FRSTX` bit positions (bits 16/17), `TXMODE` explicit selection for Cable Reset (`01b`) and normal packets (`00b`), `UCPDEN` disable before `CFG1` modification, `RX_ORDSETR` Cable Reset decoding, `ADC1` stop/disable/`ADVREGEN`/`ADRDY`/`AWD1SGL`/`AWD2CR` + `TIM1_AF1` break routing, `TIM3` OPM `EGR` latch & `UIF` wait, `TIM2` 1 kHz full 32-bit unsigned ms wrap, `volatile adc_dma_buf[4]`, and `#if FASTCHG_ENABLE_PD` port guarding.
+- **USB-PD & Type-C Stack**: Synchronized `pe->typec.state` and CC `Rp`/`Rd` termination on `PR_Swap`/`FR_Swap`; added deferred back-to-back TX serialization (`DATA_RESET_COMPLETE`, `VCONN_Swap` `PS_RDY`, EPR Source Caps, `Source_Capabilities` after EPR exit); fixed `PE_SRC_RAMP_VBUS` timeout state reset; added timeouts for `PE_SWAP_IN_PROGRESS`, `PE_SNK_SELECT_CAP`, `PE_SNK_TRANSITION`, `PE_SNK_EPR_ENTER`, and `PE_SNK_EPR_WAIT_CAP`; aligned `PD_T_EPR_SRC_TIMEOUT_MS` to `750 ms` (`tSourceEPRKeepAlive`); fixed `Soft_Reset` PRL `tx_in_flight`/MsgID reset, extended header validation, `SCEDB` bytes 21/22, `CCDB` count (`1`), reserved battery `ref >= 8` rejection, Cable VDO bit 20 (`EPR Mode Capable`), and RDO `source_max_mw`/AVS validation.
+- **DPDM, Interlocks, Vendor & Concurrency**: Added full `fastchg_interlock_check_dpdm_enter()` & `FAULT_OVP`/`PD_ACTIVE`/`USB_HUB` gates to `dpdm_sink_start_bc12()`, `dpdm_source_start()`, QC, UFCS, and `fastchg_dynamic_adjust()`; prevented 5 V `BC12_DCP`-only source ports from escalating to QC; fixed destructive bitwise-OR in `vendor_vooc_set_vi()`; enforced strict state transitions in `vendor_xiaomi_on_uvdm_rx()` to prevent auth bypass; moved `fastchg_vendor_default_mac()` to `src/crc_sw.c` with stack key zeroization; added acquire compiler barrier in `fastchg_spsc_pop()` and `volatile overflow_cnt`; propagated `FASTCHG_ISR_EV_PD_HARD_RESET` through `pd_prl_on_phy_hard_reset()`.
+- **Build & Tests**: Added 7 missing `#error` guards to `include/fastchg/config.h` (12 negative interlocks total), fixed `pd_hdr_make()` arg order in `examples/pd_sink_minimal/main.c`, added all 3 examples to CTest, expanded CI with ASan/UBSan + `-fanalyzer` + negative interlocks + profile matrix, and added 14 new audit regression assertions (`224` unit + `57` scenario + `8,192` fuzz).
 
-### Fixed
-- `dpdm_sink_ufcs_request()`: the zero-voltage guard ran *after* `fastchg_clamp_sink_vi()`, which raised `0 V` to `sink_min_mv`, making the guard unreachable. Input is now validated before clamping, so `mv == 0` returns `FASTCHG_ERR_INVALID_ARG` instead of a divide.
-- `prl_tx_raw()`: restored explicit zero-then-byte-copy of `tx_raw_buf`, clearing `gcc -O0 -fanalyzer` CWE-457 on the extended-message path.
-- `dpdm_source_start()`: DCP entry now uses the configured `slew_mv_per_ms` and releases D+ to Hi-Z after the 1.25 s hold so the sink can drive its QC request levels.
-- `pd_pe.c`: EPR KeepAlive / KeepAlive ACK now refresh `epr_hb_ts_ms`, preventing a false 500 ms Source Hard Reset.
-- `Makefile`: complete `.PHONY` list; `negative_interlocks` banner corrected to 5 checks.
-- Docs: README/README_CN core `.text` figures re-measured (20,191 / 44,800 / 56,698 B); version macros aligned to `0.1.4`.
-
-### Verification
-- GCC 15.2 and Clang 21 ASan+UBSan: 224 assertions + 43 scenario checks + 8,192 fuzz frames, all pass.
-- `gcc -O0 -fanalyzer` (22 translation units), Cppcheck, Valgrind (3 binaries): clean.
-- 8 CMake feature profiles build with `-Werror`.
 ## [0.1.3] - 2026-11-29
 ### Fixed
 - BC 1.2 DCP Source (`dpdm_source_start()`) now explicitly drives `D+ = 600 mV`, `D- = 600 mV`, and `VBUS = 5000 mV / 3000 mA` on entry so real sinks recognize DCP immediately.

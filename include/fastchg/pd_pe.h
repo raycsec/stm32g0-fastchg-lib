@@ -29,8 +29,12 @@ typedef enum {
     PE_SRC_NEGOTIATE,
     PE_SRC_RAMP_VBUS,
     PE_SRC_READY,
+    PE_SRC_DISABLED,
     PE_SRC_BLEED_SAFE0V,
     PE_SWAP_IN_PROGRESS,
+    PE_PRS_SNK_WAIT_SRC_OFF,
+    PE_PRS_SRC_OFF,
+    PE_VCONN_WAIT_PS_RDY,
     PE_HARD_RESET
 } pd_pe_state_t;
 
@@ -57,16 +61,28 @@ typedef struct {
     uint32_t pps_hb_ts_ms;
     uint32_t epr_hb_ts_ms;
 
-    uint8_t flags;
+    volatile uint8_t flags;
+    volatile uint8_t deferred_tx_flags;
+    uint8_t epr_enter_ack;
+    uint8_t epr_ka_missed;
     uint8_t active_pdo_pos;
     uint8_t pending_swap_cmd;
     uint8_t interrogate_step;
+    uint8_t snk_wait_cap_retries;
+    bool prs_send_ps_rdy;
     uint16_t contract_mv;
     uint16_t contract_ma;
     uint16_t req_mv;
     uint16_t req_ma;
     uint32_t last_rdo;
     uint32_t last_rdo_pdo;
+    /* Rollback snapshot for REJECT/WAIT/timeout recovery */
+    uint8_t prev_req_flags;
+    uint8_t prev_pdo_pos;
+    uint16_t prev_req_mv;
+    uint16_t prev_req_ma;
+    uint32_t prev_rdo;
+    uint32_t prev_rdo_pdo;
     uint32_t last_enter_usb_eudo;
 
     uint8_t peer_pdo_count;
@@ -79,7 +95,9 @@ typedef struct {
     uint16_t src_target_ma;
     uint32_t bleed_start_ms;
     uint32_t src_re_adv_count;
+    uint32_t deferred_epr_budget_mw;
     uint8_t active_slots_mask;
+    uint8_t src_caps_cnt;
 #endif
 
     uint8_t snk_pdo_count;
@@ -92,6 +110,10 @@ typedef struct {
 #if FASTCHG_ENABLE_PD_PPS || FASTCHG_ENABLE_PD_AVS
     pd_pe_dyn_ramp_t dyn_ramp;
 #endif
+#if FASTCHG_ENABLE_PD_BIST
+    uint32_t bist_ts_ms;
+    bool bist_active;
+#endif
 } pd_pe_t;
 
 #define PE_FLAG_CONTRACT    (1u << 0)
@@ -102,6 +124,13 @@ typedef struct {
 #define PE_FLAG_KEEP_UFP    (1u << 5)
 #define PE_FLAG_AUTO_INTERR (1u << 6)
 #define PE_FLAG_BLEED_OK    (1u << 7)
+
+#define PE_DEFER_DATA_RESET_COMPLETE (1u << 0)
+#define PE_DEFER_VCONN_PS_RDY        (1u << 1)
+#define PE_DEFER_SRC_CAPS            (1u << 2)
+#define PE_DEFER_EPR_SRC_CAPS        (1u << 3)
+#define PE_DEFER_PR_SWAP_PS_RDY      (1u << 4)
+#define PE_DEFER_EPR_ENTER_OK        (1u << 5)
 
 void pd_pe_init(pd_pe_t *pe,
                 const fastchg_ucpd_hal_t *ucpd,
@@ -136,6 +165,8 @@ fastchg_err_t pd_pe_request_pr_swap(pd_pe_t *pe);
 fastchg_err_t pd_pe_request_vconn_swap(pd_pe_t *pe);
 fastchg_err_t pd_pe_trigger_frs(pd_pe_t *pe);
 fastchg_err_t pd_pe_send_soft_reset(pd_pe_t *pe);
+fastchg_err_t pd_pe_send_hard_reset(pd_pe_t *pe);
+fastchg_err_t pd_pe_send_cable_reset(pd_pe_t *pe);
 fastchg_err_t pd_pe_send_data_reset(pd_pe_t *pe);
 fastchg_err_t pd_pe_send_enter_usb(pd_pe_t *pe, uint32_t eudo);
 fastchg_err_t pd_pe_send_gotomin(pd_pe_t *pe);

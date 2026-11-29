@@ -102,7 +102,7 @@
 #define PD_ADO_OVP                  (1u << 30)
 #define PD_ADO_EXT_ALERT            (1u << 31)
 
-#define PD_T_RECEIVE_MS             2u
+#define PD_T_RECEIVE_MS             1u
 #define PD_T_SENDER_RESPONSE_MS     28u
 #define PD_T_SINK_WAIT_CAP_MS       450u
 #define PD_T_PS_TRANSITION_MS       500u
@@ -114,7 +114,7 @@
 #define PD_T_PD_DEBOUNCE_MS         15u
 #define PD_T_SRC_ATTACH_DEB_MS      100u
 #define PD_T_PPS_TIMEOUT_MS         15000u
-#define PD_T_EPR_SRC_TIMEOUT_MS     500u
+#define PD_T_EPR_SRC_TIMEOUT_MS     750u
 #define PD_MAX_CHUNK_BYTES          26u
 
 static inline uint16_t pd_hdr_make(uint8_t type, uint8_t drole, uint8_t rev,

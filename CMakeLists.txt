@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libfastchg-g0 VERSION 0.1.5 LANGUAGES C)
+project(libfastchg-g0 VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -61,7 +61,6 @@ option(FASTCHG_ENABLE_TRACE            "Enable zero-cost protocol trace hook" OF
 option(FASTCHG_USE_HW_CRC              "Use STM32G0B1 hardware CRC peripheral" OFF)
 option(FASTCHG_USE_DMA                 "Use STM32G0B1 DMA1/DMAMUX1 channels" ON)
 option(FASTCHG_BUILD_TESTS             "Build host simulation test suite" ON)
-
 
 # Parent-switch gating: disabling a parent option cleanly disables its children in CMake
 if(NOT FASTCHG_ENABLE_PD)
@@ -268,6 +267,24 @@ if(FASTCHG_BUILD_TESTS)
     target_compile_definitions(fastchg_fuzz_pd_ufcs PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
     target_compile_options(fastchg_fuzz_pd_ufcs PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME fuzz_pd_ufcs_suite COMMAND fastchg_fuzz_pd_ufcs)
+    add_executable(fastchg_test_extended_coverage
+        tests/test_extended_coverage.c
+        tests/sim_env.c
+        port/stm32g0b1/pd_phy_g0b1.c
+        port/stm32g0b1/dpdm_hw_g0b1.c
+        port/stm32g0b1/crc_hw_g0b1.c
+    )
+    target_link_libraries(fastchg_test_extended_coverage PRIVATE fastchg::core)
+    target_include_directories(fastchg_test_extended_coverage PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/port/stm32g0b1
+    )
+    target_compile_definitions(fastchg_test_extended_coverage PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
+    if(NOT MSVC)
+        target_compile_options(fastchg_test_extended_coverage PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME fastchg_test_extended_coverage COMMAND fastchg_test_extended_coverage)
+
     add_executable(fastchg_test_scenarios
         tests/sim_env.c
         tests/test_scenarios.c
@@ -297,14 +314,9 @@ if(FASTCHG_BUILD_EXAMPLES)
 
     add_executable(example_proto_scanner
         examples/proto_scanner/main.c
-        tests/sim_env.c
-        port/stm32g0b1/pd_phy_g0b1.c
-        port/stm32g0b1/dpdm_hw_g0b1.c
-        port/stm32g0b1/crc_hw_g0b1.c
     )
     target_link_libraries(example_proto_scanner PRIVATE fastchg::core)
-    target_include_directories(example_proto_scanner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/port/stm32g0b1 ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_compile_definitions(example_proto_scanner PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
+    target_include_directories(example_proto_scanner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_options(example_proto_scanner PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
     add_executable(example_pd_sink_minimal
@@ -315,10 +327,17 @@ if(FASTCHG_BUILD_EXAMPLES)
     target_compile_definitions(example_pd_sink_minimal PRIVATE
         FASTCHG_ENABLE_PD=1 FASTCHG_ENABLE_PD_SINK=1 FASTCHG_ENABLE_PD_EMARKER=1
         FASTCHG_ENABLE_PD_SOURCE=0 FASTCHG_ENABLE_PD_SWAP=0 FASTCHG_ENABLE_PD_AVS=0
-        FASTCHG_ENABLE_PD_EPR=0 FASTCHG_ENABLE_PD_BATTERY_PDO=0 FASTCHG_ENABLE_PD_EXT_MSGS=0
+        FASTCHG_ENABLE_PD_PPS=0
+            FASTCHG_ENABLE_PD_EPR=0 FASTCHG_ENABLE_PD_BATTERY_PDO=0 FASTCHG_ENABLE_PD_EXT_MSGS=0
         FASTCHG_ENABLE_PD_BIST=0 FASTCHG_ENABLE_PD_SVDM=0 FASTCHG_ENABLE_DPDM=0
         FASTCHG_ENABLE_XIAOMI=0 FASTCHG_ENABLE_SCANNER=0 FASTCHG_ENABLE_POLICY=0
         FASTCHG_ENABLE_WIRE_OBSERVER=0 FASTCHG_ENABLE_PLUGIN_API=0
     )
     target_compile_options(example_pd_sink_minimal PRIVATE -Wall -Wextra -Wpedantic -Werror)
+
+    if(FASTCHG_BUILD_TESTS)
+        add_test(NAME example_dual_slot_hub_full_run COMMAND example_dual_slot_hub_full)
+        add_test(NAME example_proto_scanner_run COMMAND example_proto_scanner)
+        add_test(NAME example_pd_sink_minimal_run COMMAND example_pd_sink_minimal)
+    endif()
 endif()

@@ -59,22 +59,34 @@ fastchg_err_t vendor_scp_handshake(vendor_scp_ctx_t *ctx, uint32_t now_ms) {
     if (!ctx->keys->huawei_scp_key_loaded) { return FASTCHG_ERR_KEY_NOT_SET; }
     if (ctx->hw->set_mode) { (void)ctx->hw->set_mode(ctx->hw->ctx, FASTCHG_DPDM_MODE_PULSE_1WIRE); }
 
+    ctx->authenticated = false;
     ctx->state = SCP_STATE_PROBE;
     if ((err = scp_read_reg(ctx, SCP_REG_CLASS, &ctx->adapter_class)) != FASTCHG_OK) { ctx->state = SCP_STATE_ERROR; return err; }
-    if (scp_read_reg(ctx, SCP_REG_MAX_V, &v) == FASTCHG_OK) { ctx->max_mv = (uint16_t)((uint16_t)v * 100u); }
+    if (scp_read_reg(ctx, SCP_REG_MAX_V, &v) == FASTCHG_OK) {
+        ctx->max_mv = (uint16_t)((uint16_t)v * 100u);
+#if !FASTCHG_ENABLE_SCP_HV
+        if (ctx->max_mv > 5000u) { ctx->max_mv = 5000u; }
+#endif
+    }
     if (scp_read_reg(ctx, SCP_REG_MAX_I, &v) == FASTCHG_OK) { ctx->max_ma = (uint16_t)((uint16_t)v * 50u); }
     if (scp_read_reg(ctx, SCP_REG_CABLE_R, &v) == FASTCHG_OK) { ctx->cable_mohm = (uint16_t)((uint16_t)v * 5u); }
-    if (scp_read_reg(ctx, SCP_REG_TEMP, &v) == FASTCHG_OK) { ctx->adapter_temp_c = (int16_t)v; }
+    if (scp_read_reg(ctx, SCP_REG_TEMP, &v) == FASTCHG_OK) { ctx->adapter_temp_c = (int16_t)(int8_t)v; }
 
     ctx->state = SCP_STATE_AUTH;
     if ((err = scp_read_reg(ctx, SCP_REG_AUTH_CHAL, &chal)) != FASTCHG_OK) { ctx->state = SCP_STATE_ERROR; return err; }
     err = ctx->keys->huawei_scp_sign_cb
               ? ctx->keys->huawei_scp_sign_cb(ctx->keys->huawei_scp_key, &chal, 1u, &sig, 1u, ctx->keys->crypto_user_ctx)
               : fastchg_vendor_default_mac(ctx->keys->huawei_scp_key, &chal, 1u, &sig, 1u);
-    if (err != FASTCHG_OK) { ctx->state = SCP_STATE_ERROR; return err; }
-    if ((err = scp_write_reg(ctx, SCP_REG_AUTH_RESP, sig)) != FASTCHG_OK) { ctx->state = SCP_STATE_ERROR; return FASTCHG_ERR_AUTH_FAIL; }
+    if (err != FASTCHG_OK) {
+        volatile uint8_t *vp = &chal; *vp = 0u; vp = &sig; *vp = 0u;
+        ctx->state = SCP_STATE_ERROR; return err;
+    }
+    err = scp_write_reg(ctx, SCP_REG_AUTH_RESP, sig);
+    { volatile uint8_t *vp = &chal; *vp = 0u; vp = &sig; *vp = 0u; }
+    if (err != FASTCHG_OK) { ctx->state = SCP_STATE_ERROR; return FASTCHG_ERR_AUTH_FAIL; }
 
     ctx->authenticated = true;
+    ctx->wdt_fail_cnt = 0u;
     ctx->state = SCP_STATE_READY;
     ctx->wdt_ts_ms = now_ms;
     return FASTCHG_OK;
@@ -85,8 +97,14 @@ fastchg_err_t vendor_scp_set_vi(vendor_scp_ctx_t *ctx, uint32_t mv, uint32_t ma)
     if (!ctx || !ctx->hw || !ctx->hw->onewire_xfer || !ctx->keys) { return FASTCHG_ERR_INVALID_ARG; }
     if (!ctx->keys->huawei_scp_key_loaded) { return FASTCHG_ERR_KEY_NOT_SET; }
     if (!ctx->authenticated || ctx->state != SCP_STATE_READY) { return FASTCHG_ERR_NOT_READY; }
+    if (mv == 0u || ma == 0u) { return FASTCHG_ERR_INVALID_ARG; }
     if (ctx->max_mv > 0u && mv > ctx->max_mv) { mv = ctx->max_mv; }
     if (ctx->max_ma > 0u && ma > ctx->max_ma) { ma = ctx->max_ma; }
+#if !FASTCHG_ENABLE_SCP_HV
+    if (mv > 5000u) { mv = 5000u; }
+#endif
+    if (mv > 25500u) { mv = 25500u; }
+    if (ma > 12750u) { ma = 12750u; }
     if ((err = scp_write_reg(ctx, SCP_REG_SET_V, (uint8_t)(mv / 100u))) != FASTCHG_OK) { return err; }
     if ((err = scp_write_reg(ctx, SCP_REG_SET_I, (uint8_t)(ma / 50u))) != FASTCHG_OK) { return err; }
     if ((err = scp_write_reg(ctx, SCP_REG_CTRL, 0x01u)) != FASTCHG_OK) { return err; }
@@ -100,7 +118,13 @@ void vendor_scp_tick(vendor_scp_ctx_t *ctx, uint32_t now_ms) {
     if (!ctx || !ctx->hw || !ctx->hw->onewire_xfer || ctx->state != SCP_STATE_READY) { return; }
     if ((now_ms - ctx->wdt_ts_ms) >= SCP_WDT_MS) {
         ctx->wdt_ts_ms = now_ms;
-        if (scp_read_reg(ctx, SCP_REG_TEMP, &t) == FASTCHG_OK) { ctx->adapter_temp_c = (int16_t)t; }
+        if (scp_read_reg(ctx, SCP_REG_TEMP, &t) == FASTCHG_OK) {
+            ctx->adapter_temp_c = (int16_t)(int8_t)t;
+            ctx->wdt_fail_cnt = 0u;
+        } else if (++ctx->wdt_fail_cnt >= 3u) {
+            ctx->authenticated = false;
+            ctx->state = SCP_STATE_ERROR;
+        }
     }
 }
 

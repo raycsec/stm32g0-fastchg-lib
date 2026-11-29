@@ -36,6 +36,8 @@ typedef struct {
     bool attached;
     bool frs_enabled;
     bool frs_triggered;
+    bool swap_in_progress;
+    bool detach_debouncing;
 
     uint32_t state_ts_ms;
     uint32_t toggle_ts_ms;

@@ -15,7 +15,7 @@
 ### 1.2 Verified Peripheral Base Addresses (RM0444 Rev 6)
 | Peripheral | Bus | Base Address | Key Usage in `libfastchg-g0` |
 |---|---|---|---|
-| `TIM2` | APB1 | `0x40000000` | 32-bit 1 µs/1 ms monotonic tick & non-blocking protocol timer |
+| `TIM2` | APB1 | `0x40000000` | 32-bit 1 ms (`PSC=63999` @ 64 MHz) monotonic tick & non-blocking protocol timer |
 | `TIM3` | APB1 | `0x40000400` | QC 3.0/3+ pulse timing, AFC/FCP/VOOC/SCP waveform IC/OC |
 | `TIM1` | APB2 | `0x40012C00` | Advanced PWM / `BKIN` sub-µs fault shutoff linked to `COMP1/2/3` |
 | `USART3` | APB1 | `0x40004800` | Half-duplex single-wire 115200 bps UART + DMA for UFCS 1.0/2.0 |
@@ -36,11 +36,11 @@
 |---|---|---|
 | `0x00` | `UCPD_CFG1` | `UCPDEN[31]`, `RXDMAEN[30]`, `TXDMAEN[29]`, `RXORDSETEN[28:20]`, `PSC_UCPDCLK[19:17]`, `TRANSWIN[15:11]`, `IFRGAP[10:6]`, `HBITCLKDIV[5:0]` |
 | `0x04` | `UCPD_CFG2` | `WUPEN[3]`, `FORCECLK[2]`, `RXFILT2N3[1]`, `RXFILTDIS[0]` |
-| `0x0C` | `UCPD_CR` | `TXHRST[21]`, `RXSOPKINDBAD[20]`, `FRSTX[18]`, `FRSRXEN[17]`, `CC2TCDIS[16]`, `RDCH[15]`, `CCENABLE[11:10]`, `ANAMODE[9]`, `ANASUBMODE[8:7]`, `PHYCCSEL[6]`, `PHYRXEN[5]`, `RXMODE[4]`, `TXHRST[3]`, `TXSEND[2]`, `TXMODE[1:0]` |
+| `0x0C` | `UCPD_CR` | `CC2TCDIS[21]`, `CC1TCDIS[20]`, `RDCH[18]`, `FRSTX[17]`, `FRSRXEN[16]`, `CCENABLE[11:10]`, `ANAMODE[9]`, `ANASUBMODE[8:7]`, `PHYCCSEL[6]`, `PHYRXEN[5]`, `RXMODE[4]`, `TXHRST[3]`, `TXSEND[2]`, `TXMODE[1:0]` |
 | `0x10` | `UCPD_IMR` | `FRSEVTIE[20]`, `TYPECEVT2IE[15]`, `TYPECEVT1IE[14]`, `RXMSGENDIE[12]`, `RXOVRIE[11]`, `RXHRSTDETIE[10]`, `RXORDDETIE[9]`, `RXNEIE[8]`, `TXUNDIE[6]`, `HRSTSENTIE[5]`, `HRSTDISCIE[4]`, `TXMSGABTIE[3]`, `TXMSGSENTIE[2]`, `TXMSGDISCIE[1]`, `TXISIE[0]` |
 | `0x14` | `UCPD_SR` | `FRSEVT[20]`, `TYPEC_VSTATE_CC2[19:18]`, `TYPEC_VSTATE_CC1[17:16]`, `TYPECEVT2[15]`, `TYPECEVT1[14]`, `RXERR[13]`, `RXMSGEND[12]`, `RXOVR[11]`, `RXHRSTDET[10]`, `RXORDDET[9]`, `RXNE[8]`, `TXUND[6]`, `HRSTSENT[5]`, `HRSTDISC[4]`, `TXMSGABT[3]`, `TXMSGSENT[2]`, `TXMSGDISC[1]`, `TXIS[0]` |
 | `0x18` | `UCPD_ICR` | Write-1-to-clear (`FRSEVTCF[20]`, `TYPECEVT2CF[15]`, `TYPECEVT1CF[14]`, `RXMSGENDCF[12]`, `RXOVRCF[11]`, `RXHRSTDETCF[10]`, `RXORDDETCF[9]`, `TXUNDCF[6]`, `HRSTSENTCF[5]`, `HRSTDISCCF[4]`, `TXMSGABTCF[3]`, `TXMSGSENTCF[2]`, `TXMSGDISCCF[1]`) |
-| `0x1C` | `UCPD_TX_ORDSETR` | `TXORDSET[19:0]` (SOP=`0x0C6318`, SOP'=`0x063198`, SOP''=`0x066318`, Cable Reset=`0x036318`) |
+| `0x1C` | `UCPD_TX_ORDSETR` | `TXORDSET[19:0]` (SOP=`0x0008E318`, SOP'=`0x00031B18`, SOP''=`0x000360D8`, Cable Reset=`0x00031F07`) |
 | `0x20` | `UCPD_TX_PAYSZR` | `TXPAYSZ[9:0]` (payload byte count excluding CRC-32; HW appends CRC-32) |
 | `0x24` | `UCPD_TXDR` | `TXDATA[7:0]` (DMA target) |
 | `0x28` | `UCPD_RX_ORDSETR` | `RXORDSET[2:0]`, `RXSOP3OF4[3]`, `RXSOPKINVALID[6:4]` |
@@ -61,7 +61,7 @@
 | `UCPD1_RX` | `58` | `DMA1_Channel4` (USB-PD RX zero-copy) |
 | `UCPD1_TX` | `59` | `DMA1_Channel5` (USB-PD TX zero-copy) |
 
-### 1.5 Verified `CRC` Peripheral Register Map (RM0444 Section 16.4, Base `0x40023000`)
+### 1.5 Verified `CRC` Peripheral Register Map (RM0444 Section 14.4, Base `0x40023000`)
 | Offset | Register | Bitfields Used |
 |---|---|---|
 | `0x00` | `CRC_DR` | 8/16/32-bit write (byte-wide write via `*(volatile uint8_t *)&CRC->DR` feeds 1 byte per cycle) |
@@ -78,7 +78,7 @@
 | `DM_CTRL` | `PA5` | `DAC1_OUT2` / `ADC_IN5` / `COMP1_INM` | D- bias + voltage sense |
 | `DP_COMP` | `PA1` | `COMP1_INP` | 1.2 V sliced comparator input (UFCS/AFC/FCP) |
 | `DM_COMP` | `PA3` | `COMP2_INP` | 1.2 V sliced comparator input |
-| `UFCS_TXRX` | `PB10` | `USART3_TX` (AF4, `HDSEL=1`) | Single-wire half-duplex 115200 bps (or `PB8`/`PC4`) |
+| `UFCS_TXRX` | `PA5` | `USART3_TX` (AF4, Open-Drain, `HDSEL=1`) | Single-wire half-duplex 115200 bps (shares `PA5` muxed with `DAC1_OUT2` / `ADC_IN5`) |
 | `VBUS_ADC` | `PA0` | `ADC_IN0` (AWD1) | Scaled VBUS divider sense + HW Analog Watchdog |
 | `IBUS_ADC` | `PA2` | `ADC_IN2` (AWD2) | Current-sense amplifier output + HW OCP Watchdog |
 | `MUX_SEL` | `PB0` | GPIO Push-Pull | `CH442E` `IN`: `0` = MCU fast-charge stack, `1` = USB 2.0 Hub |
@@ -113,16 +113,14 @@
 #### Verified Control Message Types (`Extended=0, NDO=0`)
 | ID | Name | ID | Name | ID | Name |
 |---|---|---|---|---|---|
-| `0x01` | `GoodCRC` | `0x0A` | `VCONN_Swap` | `0x14` | `Get_Sink_Cap_Extended` |
-| `0x02` | `GotoMin` | `0x0B` | `Wait` | `0x15` | `Get_Source_Info` |
-| `0x03` | `Accept` | `0x0C` | `Soft_Reset` | `0x16` | `Get_Status` |
-| `0x04` | `Reject` | `0x0D` | `Data_Reset` | `0x17` | `FR_Swap` |
-| `0x05` | `Ping` | `0x0E` | `Data_Reset_Complete` | `0x18` | `Get_PPS_Status` |
-| `0x06` | `PS_RDY` | `0x0F` | `Not_Supported` | `0x19` | `Get_Country_Codes` |
-| `0x07` | `Get_Source_Cap` | `0x10` | `Get_Source_Cap_Extended` | `0x1A` | `Get_Sink_Cap_Extended` (PD 3.0/3.1+) |
-| `0x08` | `Get_Sink_Cap` | `0x11` | `Get_Status` | `0x1B` | `Get_Source_Info` |
-| `0x09` | `DR_Swap` | `0x12` | `FR_Swap` | `0x1C` | `Get_Revision` |
-| `0x0A` | `PR_Swap` | `0x13` | `Get_PPS_Status` | — | — |
+| `0x01` | `GoodCRC` | `0x09` | `DR_Swap` | `0x11` | `Get_Source_Cap_Extended` |
+| `0x02` | `GotoMin` | `0x0A` | `PR_Swap` | `0x12` | `Get_Status` |
+| `0x03` | `Accept` | `0x0B` | `VCONN_Swap` | `0x13` | `FR_Swap` |
+| `0x04` | `Reject` | `0x0C` | `Wait` | `0x14` | `Get_PPS_Status` |
+| `0x05` | `Ping` | `0x0D` | `Soft_Reset` | `0x15` | `Get_Country_Codes` |
+| `0x06` | `PS_RDY` | `0x0E` | `Data_Reset` | `0x16` | `Get_Sink_Cap_Extended` |
+| `0x07` | `Get_Source_Cap` | `0x0F` | `Data_Reset_Complete` | `0x17` | `Get_Source_Info` |
+| `0x08` | `Get_Sink_Cap` | `0x10` | `Not_Supported` | `0x18` | `Get_Revision` |
 
 > **Canonical USB PD 3.2/3.3 Table 6.5 Control Message IDs (Locked)**:
 > `0x01` GoodCRC, `0x02` GotoMin, `0x03` Accept, `0x04` Reject, `0x05` Ping, `0x06` PS_RDY, `0x07` Get_Source_Cap, `0x08` Get_Sink_Cap, `0x09` DR_Swap, `0x0A` PR_Swap, `0x0B` VCONN_Swap, `0x0C` Wait, `0x0D` Soft_Reset, `0x0E` Data_Reset, `0x0F` Data_Reset_Complete, `0x10` Not_Supported, `0x11` Get_Source_Cap_Extended, `0x12` Get_Status, `0x13` FR_Swap, `0x14` Get_PPS_Status, `0x15` Get_Country_Codes, `0x16` Get_Sink_Cap_Extended, `0x17` Get_Source_Info, `0x18` Get_Revision.
@@ -183,8 +181,9 @@
 | `tSinkWaitCap` | 310–620 ms | 450 ms | Wait for initial `Source_Capabilities` |
 | `tPSTransition` | 450–550 ms | 500 ms | Wait for `PS_RDY` after `Accept` |
 | `tPPSRequest` | max 10 s | 6000 ms (5–8 s) | Sink PPS keep-alive request interval |
+| `tPPSTimeout` | 12–15 s | 15000 ms | Source PPS watchdog before Hard Reset |
 | `tSinkEPRKeepAlive` | 250–500 ms | 300 ms | Sink EPR KeepAlive heartbeat |
-| `tEPRSourceCableTimer` | 300 ms | 300 ms | EPR cable/keepalive supervision |
+| `tSourceEPRKeepAlive` | 750–1000 ms | 750 ms | Source EPR KeepAlive watchdog before Hard Reset |
 | `tSafe0V` | max 275 ms | ≤275 ms | VBUS bleed to `<0.8 V` on detach / Hard Reset |
 | `tChunkSenderResponse` | 24–30 ms | 25 ms | Chunked extended message next-chunk timeout |
 | `tCCDebounce` | 100–200 ms | 120 ms | Type-C CC attach debounce |
@@ -199,7 +198,7 @@
   - `Sync`: `0xAA` (1 B)
   - `Header`: 2 B (`DevAddr[15:13]`: `0x01`=Source, `0x02`=Sink, `0x03`=Cable; `MsgNum[12:9]`; `ProtVer[8:3]`: `0x01`=UFCS 1.0, `0x02`=UFCS 2.0; `MsgType[2:0]`: `0x00`=Ctrl, `0x01`=Data, `0x02`=Vendor)
   - `Command`: 1 B
-  - `Length`: 1 B (`0..255`, 0 for Control)
+  - `Length`: 1 B (Data/Vendor frames only; **omitted** in 5-byte Control frames per TTAF 083-2022 §5.3.2: `Sync[1] + Header[2] + Cmd[1] + CRC8[1]`)
   - `Payload`: `Length` B
   - `CRC-8`: 1 B, **Polynomial `0x29`**, Init `0x00`, MSB-first, no final XOR (directly hardware-accelerated by STM32G0B1 `CRC` unit with `POLYSIZE=10`, `CRC_POL=0x29`, `CRC_INIT=0x00`).
 - **Key Control Commands**: `0x00` Ping, `0x01` Ack, `0x02` Nck, `0x03` Accept, `0x04` SoftReset, `0x05` PowerReady, `0x06` GetOutputCap, `0x07` GetSourceInfo, `0x08` GetSinkInfo, `0x09` GetCableInfo, `0x0A` GetDeviceInfo, `0x0B` GetErrorInfo, `0x0C` DetectCableInfo, `0x0D` StartCableDetect, `0x0E` EndCableDetect, `0x0F` ExitUFCS.
@@ -219,8 +218,8 @@
 | **QC 4 / 4+ / 5 / 5+** | USB-PD 3.0+ PPS APDO (3.3–21 V @ 20 mV, 50 mA) + `Get_Status`/`Get_PPS_Status` thermal telemetry | Up to 100 W+ (dual-charge-pump 20 V/5 A) |
 | **Samsung SFC / SFC 2.0** | USB-PD 3.0+ PPS APDO (`3.3–11 V / 4.05–5.0 A`, 45 W requires verified 5 A E-Marker cable) | 25 W (SFC) / 45 W (SFC 2.0) |
 | **Samsung AFC** | D+ 0.6 V hold → D- drop → UI = `160 µs` Manchester/NRZ 1-wire ping + 8-bit voltage/current byte (`0x46`=9V/1.67A, `0x76`=12V/2.1A) + parity on D+ | 9 V / 12 V up to 25 W |
-| **Huawei FCP** | D+ 0.6 V hold → UI = `160 µs` half-duplex frame on D+ (`CMD 0x0B` single read, `0x0C` single write, `0x2C` V_OUT reg `0x21`/`0x22`, CRC-8) | 9 V / 12 V up to 18 W |
-| **MTK PE+ 1.1 / 2.0** | VBUS load current pulses via `power_ops->pulse_load()`: PE+ 1.1 (100 ms / 300 ms / 500 ms up/down pattern); PE+ 2.0 (6-bit voltage code + 50 ms/100 ms bit slots) | PE+ 1.1: 5/7/9/12 V; PE+ 2.0: 5–20 V (0.5 V step) |
+| **Huawei FCP** | D+ 0.6 V hold → UI = `160 µs` half-duplex frame on D+ (`CMD 0x0B` single read, `0x0C` single write, `0x2C` V_OUT reg `0x2C` (`mv/100`) + `0x2B` (`0x01` enable), CRC-8) | 9 V / 12 V up to 18 W |
+| **MTK PE+ 1.1 / 2.0** | VBUS load current pulses via `power_ops->pulse_load()`: PE+ 1.1 (100 ms / 300 ms / 500 ms up/down pattern); PE+ 2.0 (5-bit voltage code + 50 ms/100 ms bit slots) | PE+ 1.1: 5/7/9/12 V; PE+ 2.0: 5–20 V (0.5 V step) |
 
 ---
 

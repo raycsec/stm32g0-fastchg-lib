@@ -13,7 +13,8 @@ English | [简体中文](README_CN.md)
 | USB PD Extended & VDM (14 messages: `BCDB`, `BSDO`, `ADO`, `SDB`, `PPSSDB`, `SIDO`, `SCEDB`, `SKEDB`, `MIDB`, `RMDO`, `CCDB`, `CIDB`, 260 B `VDEDB`, `Security`/`FW_Update`, `SOP'`/`SOP''` E-Marker) | Responder / Requester | `PD_EXT_MSGS`, `PD_EXT_BATTERY`, `PD_EXT_STATUS`, `PD_EXT_CAPS_INFO`, `PD_EXT_VDEDB`, `PD_EXT_SEC_FW`, `PD_EMARKER`, `PD_SVDM` | `UCPD1` + `DMA1` |
 | Qualcomm QC 2.0 / 3.0 / 3+ & QC 4–5+ / Samsung SFC 2.0 | Sink / Source | `FASTCHG_ENABLE_QC`, `QC2`, `QC3`, `PD_PPS` | `DAC1`, `ADC1`, `TIM3` |
 | UFCS 1.0 / 2.0 (115200 bps, CRC-8 `0x29`, 40 W auth-free, >40 W auth, reverse charge) | Sink / Source | `FASTCHG_ENABLE_UFCS`, `UFCS_AUTH`, `UFCS_INFO`, `UFCS_SOURCE` | `USART3` + `DMA1` (54/55), `CRC` |
-| BC 1.2 (SDP/CDP/DCP), Apple 2.4 A, Samsung 2 A, AFC, FCP, MTK PE+ 1.1 / 2.0 | Sink / Source | `BC12_LEGACY`, `APPLE_SAMSUNG_2A`, `AFC`, `FCP`, `MTK_PE11`, `MTK_PE20` | `DAC1`, `COMP1–3`, `ADC1`, `TIM3`, `CH442E` |
+| BC 1.2 (SDP/CDP/DCP), Apple 2.4 A, Samsung 2 A | Sink / Source | `BC12_LEGACY`, `APPLE_SAMSUNG_2A` | `DAC1`, `COMP1/2`, `ADC1`, `TIM3`, `CH442E` |
+| Samsung AFC, Huawei FCP, MTK PE+ 1.1 / 2.0 | Sink | `AFC`, `FCP`, `MTK_PE11`, `MTK_PE20` | `DAC1`, `ADC1`, `TIM3`, `CH442E` |
 | Vendor Engines: Xiaomi VDM (`0x2717`), OPPO VOOC/SuperVOOC, vivo FlashCharge, Huawei SCP | Sink | `XIAOMI`/`XIAOMI_AUTH`, `VOOC`/`VOOC_SUPERVOOC`, `VIVO`/`VIVO_AUTH`, `SCP`/`SCP_HV` | `UCPD1` / `USART3` / `TIM3` / `CRC` |
 | System & Diagnostics: Lock-free SPSC ISR queue, `fastchg_next_wakeup_ms()`, Unified Profiles, Source Broadcast, Wire Observer, Trace Hook, Plugin API, Scanner, Policy | App / System | `WIRE_OBSERVER`, `PLUGIN_API`, `SCANNER`, `POLICY`, `TRACE` | Platform-independent |
 
@@ -48,9 +49,9 @@ Measured with `gcc 12.2.0` (`-std=c99 -Wall -Wextra -Wpedantic -Werror -Os -ffun
 
 | Profile | Core `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A: Minimal PD-Sink-Only | `20,191 B` | `0 B` | `0 B` | `1,136 B` |
-| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `44,800 B` | `0 B` | `0 B` | `1,760 B` |
-| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `56,705 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile A: Minimal PD-Sink-Only | `19,961 B` | `0 B` | `0 B` | `1,152 B` |
+| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `49,114 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `65,671 B` | `0 B` | `0 B` | `1,864 B` |
 
 ## 4. Integration Steps
 
@@ -108,18 +109,18 @@ void app_loop(void) {
 | Peripheral | Pin(s) / Base | Configuration & DMA | Errata / Electrical Notes |
 |---|---|---|---|
 | `UCPD1` | `PA8` (CC1), `PB15` (CC2), `0x4000A000` | HSI16: `PSC=0`, `HBITCLKDIV=26`, `TRANSWIN=7`, `IFRGAP=15`; `DMAMUX1` RX=`58`, TX=`59` | **ES0548 §2.17.1**: TX DMA high priority + `TXUND` recovery; set `SYSCFG_CFGR1.UCPD1_STROBE` (bit 9) after init; external CC ESD/OVP clamps (`<= 24 V`) |
-| `CRC` | `0x40023000` | Programmable poly (`0x29` UFCS CRC-8, CRC-16, CRC-32) + bit reversal | `364 B` driver; host fallback in `src/crc_sw.c` |
-| `USART3` | Half-duplex single-wire | 115200 bps 8N1; `DMAMUX1` RX=`54`, TX=`55` | DMA-driven UFCS / SCP framing |
-| `ADC1` + AWD | VBUS / IBUS / D+ / D- / Temp | HW oversampling + AWD1–3; `DMAMUX1`=`5` | **ES0548 §2.6.2**: ensure `ADEN=0` before writing `ADC_CFGR1`/`CFGR2` |
-| `DMA1` / `DMAMUX1` | Ch1–Ch6 | Static channel routing | **ES0548 §2.5.4**: disable DMA channel and clear `DMAREQ_ID=0` before remapping |
-| `DAC1` + `COMP1–3` + `TIM3` | `PA4`/`PA5` (DAC OUT1/2) | D+/D- bias, 1.2 V slicer, `TIM_BKIN` hardware fault brake | Hardware cutoff independent of CPU latency |
+| `CRC` | `0x40023000` | Programmable poly (`0x29` UFCS CRC-8, CRC-16, CRC-32) + bit reversal | `436 B` driver; host fallback in `src/crc_sw.c` |
+| `USART3` | `PA5` (AF4, Open-Drain, `HDSEL=1`) | 115200 bps 8N1; `DMAMUX1` RX=`54`, TX=`55` | DMA-driven UFCS framing (SCP/VOOC use board 1-Wire / bit-bang hooks) |
+| `ADC1` + AWD | `PA0`/`PA2`/`PA4`/`PA5` (VBUS / IBUS / D+ / D-) | 16x HW oversampling + `AWD1`/`AWD2`; `DMAMUX1`=`5` | **ES0548 §2.6.2**: ensure `ADEN=0` before writing `ADC_CFGR1`/`CFGR2` |
+| `DMA1` / `DMAMUX1` | Ch1–Ch5 | Static channel routing (ADC1 / USART3 / UCPD1) | **ES0548 §2.5.4**: disable DMA channel and clear `DMAREQ_ID=0` before remapping |
+| `DAC1` + `COMP1/2` + `TIM1/2/3` | `PA4`/`PA5` (DAC), `PA1`/`PA3` (COMP), `PB0`/`PB1` (`CH442E`) | D+/D- bias, 1.2 V slicer, `TIM1_BKIN` hardware fault brake | Hardware cutoff independent of CPU latency |
 | `CH442E` | GPIO SEL | `CH0` = MCU, `CH1` = USB 2.0 Hub | Interlocked against active D+/D- protocols and USB SOF |
 
 ### Electrical Precautions
 1. **Anti-Loop Power Lock, Anti-Backfeed & `vSafe0V` 275 ms Bleed**: On Source attach, `lock_local_power(true)` is invoked before `vSafe5V` bring-up and `lock_local_power(false)` is restored only after `vSafe0V` (`<= 800 mV` within `275 ms`). Call `fastchg_source_set_power_budget(ctx, max_mw, active_slots_mask)` to dynamically step between 50 W / 100 W / 140 W+ EPR/AVS/PPS tiers or exit EPR mid-discharge without dropping VBUS.  Check `fastchg_interlock_check_source_fet_enable(&g_fc.interlock, port_vbus_mv, sink_path_active)` before closing Source VBUS FET (rejects `> 800 mV`, active Sink path, or latched `FAULT_OVP`). Wire a discharge circuit to `pwr->set_vbus_bleed(true)` so VBUS falls `< 0.8 V` within `275 ms` on detach.
 2. **E-Marker 3 A / 5 A & 20 V / 50 V EPR Gating**: Requests `> 3000 mA` return `FASTCHG_ERR_CABLE_LIMIT` and `> 20000 mV` return `FASTCHG_ERR_INTERLOCK` until `SOP'` E-Marker verification completes.
 3. **`CH442E` Switching**: Call `fastchg_api_dpdm_reset()` then `fastchg_api_switch_mux_to_hub()` before USB enumeration. USB SOF blocks D+/D- fast-charge injection with `FASTCHG_ERR_INTERLOCK`.
-4. **PD-Priority QC Mutex & Source Watchdogs**: D+/D- BC 1.2 DCP (0.6 V mirror) and QC 2.0/3.0/3+ Source (1.25 s hold) are locked out immediately upon USB-PD `GoodCRC` (`FASTCHG_LOCK_PD_ACTIVE`). Service `fastchg_poll()` before `fastchg_next_wakeup_ms()` expires so `tPPSRequest` (`<= 8 s`), Source `tPPSTimeout` (`15 s` Hard Reset watchdog), and EPR KeepAlive (`<= 300 ms` / `500 ms` Source watchdog) stay synchronized.
+4. **PD-Priority QC Mutex & Source Watchdogs**: D+/D- BC 1.2 DCP (0.6 V mirror) and QC 2.0/3.0/3+ Source (1.25 s hold) are locked out immediately upon USB-PD `GoodCRC` (`FASTCHG_LOCK_PD_ACTIVE`). Service `fastchg_poll()` before `fastchg_next_wakeup_ms()` expires so `tPPSRequest` (`<= 8 s`), Source `tPPSTimeout` (`15 s` Hard Reset watchdog), and EPR KeepAlive (`<= 300 ms` Sink / `750 ms` Source watchdog) stay synchronized.
 5. **Interlock Errors**: On `FASTCHG_ERR_INTERLOCK`, check `g_fc.interlock.last_violation_mask`; on `FASTCHG_ERR_HW_FAULT`, open VBUS FET and clear via `fastchg_api_set_fault_latch(&g_fc, false)` only after telemetry returns to safe limits.
 
 ## 7. Build, Verification & License
@@ -128,6 +129,8 @@ void app_loop(void) {
 make clean && make all && make test
 make asan
 make analyzer
+make hw_crc_test         # FASTCHG_USE_HW_CRC=1 static archive link & 123-assertion test
+make non_sim_port        # Bare-metal non-SIM_MMIO STM32G0B1 port compile audit
 make stripped_size
 make profile_matrix
 make negative_interlocks

@@ -1,7 +1,7 @@
 # Architecture (`libfastchg-g0`)
 
 ## Layered Decoupling
-1. **Top-Level Orchestrator (`fastchg.c`)**: Holds a single re-entrant `fastchg_ctx_t` (3,632 bytes, 0 static globals) binding Policy Engine, D+/D- Engine, 4 Vendor Modules, Scanner, and Policy Arbitrator.
+1. **Top-Level Orchestrator (`fastchg.c`)**: Holds a single re-entrant `fastchg_ctx_t` (1,864 bytes in Profile C, 1,152 bytes in Profile A, 0 static globals) binding Policy Engine, D+/D- Engine, 4 Vendor Modules, Scanner, and Policy Arbitrator.
 2. **USB-PD Stack (`pd_typec.c` → `pd_prl.c` → `pd_ext_msgs.c` → `pd_pe.c`)**:
    - `pd_typec`: DRP Rp/Rd toggling, CC1/CC2 debounce (`tCCDebounce=120ms`, `tPDDebounce=15ms`), native Rp current classification, FRS signaling.
    - `pd_prl`: SOP/SOP'/SOP'' MessageID counters, GoodCRC ACK, deterministic retry timer (`tReceive`), and reusable 260-byte static scratchpad for Chunked Extended Message TX/RX.

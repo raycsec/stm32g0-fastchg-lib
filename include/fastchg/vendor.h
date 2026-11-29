@@ -36,6 +36,7 @@ typedef struct {
     uint16_t req_mv;
     uint16_t req_ma;
     uint8_t  state;
+    uint8_t  wdt_fail_cnt;
     bool     authenticated;
 } vendor_xiaomi_ctx_t;
 
@@ -66,6 +67,7 @@ typedef struct {
     uint16_t req_ma;
     uint8_t  state;
     uint8_t  adapter_id;
+    uint8_t  wdt_fail_cnt;
     bool     is_supervooc;
     bool     authenticated;
 } vendor_vooc_ctx_t;
@@ -95,6 +97,7 @@ typedef struct {
     uint16_t req_mv;
     uint16_t req_ma;
     uint8_t  state;
+    uint8_t  wdt_fail_cnt;
     bool     authenticated;
 } vendor_vivo_ctx_t;
 
@@ -125,6 +128,7 @@ typedef struct {
     uint16_t req_ma;
     uint8_t  state;
     uint8_t  adapter_class;
+    uint8_t  wdt_fail_cnt;
     bool     authenticated;
 } vendor_scp_ctx_t;
 

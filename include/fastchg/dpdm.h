@@ -77,6 +77,7 @@ typedef struct {
     uint8_t ver;
     uint8_t msg_num;
     uint8_t cap_count;
+    uint8_t hb_fail_cnt;
     bool authenticated;
     uint16_t wdt_ms;
     uint16_t cable_max_ma;
@@ -87,6 +88,7 @@ typedef struct {
 
 typedef struct {
     bool is_pe20;
+    bool step_down;
     uint8_t pulse_idx;
     uint8_t pulse_total;
     uint8_t pe20_code;

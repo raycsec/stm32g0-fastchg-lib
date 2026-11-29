@@ -71,6 +71,10 @@ void pd_typec_on_frs_rx(pd_typec_t *tc) {
     tc->frs_triggered = true;
     if (tc->state == TYPEC_STATE_ATTACHED_SNK) {
         tc->state = TYPEC_STATE_ATTACHED_SRC;
+        tc->swap_in_progress = true;
+        if (tc->time_ops && tc->time_ops->now_ms) {
+            tc->state_ts_ms = tc->time_ops->now_ms(tc->time_ops->ctx);
+        }
         if (tc->ucpd && tc->ucpd->set_cc_termination) {
             (void)tc->ucpd->set_cc_termination(tc->ucpd->ctx, rp_to_term(tc->rp_advertised));
         }
@@ -111,7 +115,7 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
                 tc->toggle_ts_ms = now_ms;
             } else if (cc1 != tc->last_cc1 || cc2 != tc->last_cc2) {
                 tc->last_cc1 = cc1; tc->last_cc2 = cc2; tc->state_ts_ms = now_ms;
-            } else if ((now_ms - tc->state_ts_ms) >= PD_T_CC_DEBOUNCE_MS) {
+            } else if (vbus_mv >= 3500u && (now_ms - tc->state_ts_ms) >= PD_T_CC_DEBOUNCE_MS) {
                 uint8_t active_cc = (cc1 != CC_SNK_OPEN) ? cc1 : cc2;
                 tc->polarity = (cc1 != CC_SNK_OPEN) ? FASTCHG_CC1 : FASTCHG_CC2;
                 tc->rp_detected = (active_cc == CC_SNK_RP_3P0) ? FASTCHG_RP_3P0A :
@@ -119,6 +123,7 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
                                                                  FASTCHG_RP_DEFAULT;
                 tc->attached = true;
                 tc->state = TYPEC_STATE_ATTACHED_SNK;
+                tc->state_ts_ms = now_ms;
                 if (tc->ucpd->select_cc_polarity) { (void)tc->ucpd->select_cc_polarity(tc->ucpd->ctx, tc->polarity); }
                 if (tc->ucpd->enable_rx) { (void)tc->ucpd->enable_rx(tc->ucpd->ctx, true, true); }
             }
@@ -126,17 +131,26 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
 
         case TYPEC_STATE_ATTACHED_SNK: {
             uint8_t active_cc = (tc->polarity == FASTCHG_CC1) ? cc1 : cc2;
-            if (active_cc == CC_SNK_OPEN && vbus_mv < 3500u) {
-                tc->attached = false;
-                tc->polarity = FASTCHG_CC_NONE;
-                tc->rp_detected = FASTCHG_RP_NONE;
-                tc->state = TYPEC_STATE_UNATTACHED_SNK;
-                tc->toggle_ts_ms = now_ms;
-                if (tc->ucpd->enable_rx) { (void)tc->ucpd->enable_rx(tc->ucpd->ctx, false, false); }
-            } else if (active_cc != CC_SNK_OPEN) {
-                tc->rp_detected = (active_cc == CC_SNK_RP_3P0) ? FASTCHG_RP_3P0A :
-                                  (active_cc == CC_SNK_RP_1P5) ? FASTCHG_RP_1P5A :
-                                                                 FASTCHG_RP_DEFAULT;
+            if (!tc->swap_in_progress && active_cc == CC_SNK_OPEN) {
+                if (vbus_mv < 3500u) {
+                    tc->attached = false;
+                    tc->detach_debouncing = false;
+                    tc->polarity = FASTCHG_CC_NONE;
+                    tc->rp_detected = FASTCHG_RP_NONE;
+                    tc->state = TYPEC_STATE_UNATTACHED_SNK;
+                    tc->toggle_ts_ms = now_ms;
+                    if (tc->ucpd->enable_rx) { (void)tc->ucpd->enable_rx(tc->ucpd->ctx, false, false); }
+                } else {
+                    tc->detach_debouncing = true;
+                    tc->state_ts_ms = now_ms;
+                }
+            } else {
+                tc->detach_debouncing = false;
+                if (active_cc != CC_SNK_OPEN) {
+                    tc->rp_detected = (active_cc == CC_SNK_RP_3P0) ? FASTCHG_RP_3P0A :
+                                      (active_cc == CC_SNK_RP_1P5) ? FASTCHG_RP_1P5A :
+                                                                     FASTCHG_RP_DEFAULT;
+                }
             }
             break;
         }
@@ -166,6 +180,7 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
                 tc->polarity = (cc1 == CC_SRC_RD) ? FASTCHG_CC1 : FASTCHG_CC2;
                 tc->attached = true;
                 tc->state = TYPEC_STATE_ATTACHED_SRC;
+                tc->state_ts_ms = now_ms;
                 if (tc->ucpd->select_cc_polarity) { (void)tc->ucpd->select_cc_polarity(tc->ucpd->ctx, tc->polarity); }
                 if (tc->ucpd->enable_rx) { (void)tc->ucpd->enable_rx(tc->ucpd->ctx, true, true); }
             }
@@ -173,8 +188,13 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
 
         case TYPEC_STATE_ATTACHED_SRC: {
             uint8_t active_cc = (tc->polarity == FASTCHG_CC1) ? cc1 : cc2;
-            if (active_cc != CC_SRC_RD) {
+            if (tc->swap_in_progress && (uint32_t)(now_ms - tc->state_ts_ms) >= 480u /* tPSSourceOn max */) {
+                tc->swap_in_progress = false;
+            }
+            if (!tc->swap_in_progress && active_cc != CC_SRC_RD) {
+                tc->detach_debouncing = true;
                 if ((now_ms - tc->state_ts_ms) >= PD_T_PD_DEBOUNCE_MS) {
+                    tc->detach_debouncing = false;
                     tc->attached = false;
                     tc->polarity = FASTCHG_CC_NONE;
                     tc->state = TYPEC_STATE_UNATTACHED_SRC;
@@ -182,6 +202,7 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
                     if (tc->ucpd->enable_rx) { (void)tc->ucpd->enable_rx(tc->ucpd->ctx, false, false); }
                 }
             } else {
+                tc->detach_debouncing = false;
                 tc->state_ts_ms = now_ms;
             }
             break;

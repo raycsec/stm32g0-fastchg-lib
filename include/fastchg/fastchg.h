@@ -81,6 +81,7 @@ typedef struct {
     const fastchg_power_ops_t *pwr;
 #if FASTCHG_ENABLE_PLUGIN_API
     const void *ext_plugin;
+    bool ext_plugin_active;
 #endif
 #if FASTCHG_ENABLE_TRACE
     fastchg_trace_cb_t trace_cb;

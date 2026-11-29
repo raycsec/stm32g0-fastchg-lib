@@ -53,22 +53,34 @@ fastchg_err_t fastchg_policy_compute(const fastchg_policy_cfg_t *cfg,
         target_ma = 1500u;
     }
 
-    if ((report->cable.flags & FASTCHG_CBL_VERIFIED) == 0u) {
-        if (target_ma > 3000u) { target_ma = 3000u; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
-        if (target_mv > 20000u) { target_mv = 20000u; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
-    } else {
-        if (target_ma > report->cable.max_ma) { target_ma = report->cable.max_ma; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
-        if (target_mv > report->cable.max_mv) { target_mv = report->cable.max_mv; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
+    /* Apply USB-PD E-Marker 3A/20V clamp only for USB-PD protocols */
+    if (out->chosen_proto >= FASTCHG_PROTO_PD_2_0 && out->chosen_proto <= FASTCHG_PROTO_SAMSUNG_SFC2) {
+        if ((report->cable.flags & FASTCHG_CBL_VERIFIED) == 0u) {
+            if (target_ma > 3000u) { target_ma = 3000u; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
+            if (target_mv > 20000u) { target_mv = 20000u; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
+        } else {
+            if (report->cable.max_ma > 0u && target_ma > report->cable.max_ma) { target_ma = report->cable.max_ma; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
+            if (report->cable.max_mv > 0u && target_mv > report->cable.max_mv) { target_mv = report->cable.max_mv; out->flags |= POLICY_DEC_CABLE_CLAMPED; }
+        }
+    }
+    /* Quantize continuous target voltage for discrete-step legacy protocols */
+    if (out->chosen_proto == FASTCHG_PROTO_QC2_0) {
+        target_mv = (target_mv >= 20000u) ? 20000u : (target_mv >= 12000u) ? 12000u : (target_mv >= 9000u) ? 9000u : 5000u;
+    } else if (out->chosen_proto == FASTCHG_PROTO_AFC) {
+        target_mv = 9000u;
+    } else if (out->chosen_proto == FASTCHG_PROTO_FCP) {
+        target_mv = (target_mv >= 12000u) ? 12000u : (target_mv >= 9000u) ? 9000u : 5000u;
     }
 
     if (board_temp_deci_c >= cfg->temp_derate_deci_c) {
+        uint32_t floor_ma = (target_ma < 500u) ? target_ma : 500u;
         target_ma = (target_ma * 50u) / 100u;
-        if (target_ma < 500u) { target_ma = 500u; }
+        if (target_ma < floor_ma) { target_ma = floor_ma; }
         out->flags |= POLICY_DEC_THERMAL_DERATED;
     }
 
-    out->desired_vbus_mv = (uint16_t)target_mv;
-    out->desired_ibus_ma = (uint16_t)target_ma;
+    out->desired_vbus_mv = (target_mv > 65535u) ? 65535u : (uint16_t)target_mv;
+    out->desired_ibus_ma = (target_ma > 65535u) ? 65535u : (uint16_t)target_ma;
     return FASTCHG_OK;
 }
 
@@ -106,8 +118,44 @@ fastchg_err_t fastchg_policy_apply(const fastchg_policy_decision_t *dec,
         case FASTCHG_PROTO_QC2_0:
             return dpdm_ptr ? dpdm_sink_qc2_set_mv((dpdm_engine_t *)dpdm_ptr, dec->desired_vbus_mv) : FASTCHG_ERR_NOT_READY;
 #endif
-        default:
+#if FASTCHG_ENABLE_AFC_FCP
+        case FASTCHG_PROTO_AFC:
+            return dpdm_ptr ? dpdm_sink_afc_request((dpdm_engine_t *)dpdm_ptr, dec->desired_vbus_mv) : FASTCHG_ERR_NOT_READY;
+        case FASTCHG_PROTO_FCP:
+            return dpdm_ptr ? dpdm_sink_fcp_request((dpdm_engine_t *)dpdm_ptr, dec->desired_vbus_mv) : FASTCHG_ERR_NOT_READY;
+#endif
+#if FASTCHG_ENABLE_MTK_PE
+        case FASTCHG_PROTO_MTK_PE_1_1:
+            return dpdm_ptr ? dpdm_sink_mtk_pe_request((dpdm_engine_t *)dpdm_ptr, dec->desired_vbus_mv, false) : FASTCHG_ERR_NOT_READY;
+        case FASTCHG_PROTO_MTK_PE_2_0:
+            return dpdm_ptr ? dpdm_sink_mtk_pe_request((dpdm_engine_t *)dpdm_ptr, dec->desired_vbus_mv, true) : FASTCHG_ERR_NOT_READY;
+#endif
+        case FASTCHG_PROTO_TYPEC_DEFAULT:
+        case FASTCHG_PROTO_TYPEC_1P5A:
+        case FASTCHG_PROTO_TYPEC_3P0A:
+        case FASTCHG_PROTO_BC12_SDP:
+        case FASTCHG_PROTO_BC12_CDP:
+        case FASTCHG_PROTO_BC12_DCP:
+        case FASTCHG_PROTO_APPLE_2P4A:
+        case FASTCHG_PROTO_SAMSUNG_2A:
+#if FASTCHG_ENABLE_XIAOMI
+        case FASTCHG_PROTO_XIAOMI_VDM:
+#endif
+#if FASTCHG_ENABLE_VOOC
+        case FASTCHG_PROTO_OPPO_VOOC:
+#if FASTCHG_ENABLE_VOOC_SUPERVOOC
+        case FASTCHG_PROTO_OPPO_SUPERVOOC:
+#endif
+#endif
+#if FASTCHG_ENABLE_VIVO
+        case FASTCHG_PROTO_VIVO_FC:
+#endif
+#if FASTCHG_ENABLE_SCP
+        case FASTCHG_PROTO_HUAWEI_SCP:
+#endif
             return FASTCHG_OK;
+        default:
+            return FASTCHG_ERR_NO_SUPPORT;
     }
 }
 

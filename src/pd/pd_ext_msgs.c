@@ -39,9 +39,10 @@ static void build_scedb(const pd_ext_engine_t *eng, uint8_t out[25]) {
     out[9]  = eng->cfg ? eng->cfg->hw_rev : 0x10u;
     out[11] = 2u;
     out[12] = 0x01u;
-    out[21] = (uint8_t)(((bat_cnt & 0x0Fu) << 4) | (bat_cnt & 0x0Fu));
-    out[22] = 0x02u;
-    out[23] = eng->active_source_pdp_w;
+    /* USB PD 3.1 Table 6-52: Byte 21 = Source Inputs, Byte 22 = Number of Batteries/Slots */
+    out[21] = 0x02u;
+    out[22] = (uint8_t)(bat_cnt & 0x0Fu);
+    out[23] = (eng->active_source_pdp_w > 100u) ? 100u : eng->active_source_pdp_w;
     out[24] = eng->cfg ? eng->cfg->max_pdp_w : eng->active_source_pdp_w;
 }
 
@@ -59,7 +60,7 @@ static void build_skedb(const pd_ext_engine_t *eng, uint8_t out[24]) {
     out[10] = 0x01u; out[11] = 0x01u; out[14] = 0x01u;
     out[16] = (uint8_t)((bat_cnt & 0x0Fu) << 4);
     out[17] = 0x01u;
-    out[18] = 5u; out[19] = 65u; out[20] = 140u;
+    out[18] = 5u; out[19] = 65u; out[20] = 100u;
     out[21] = 28u; out[22] = 100u; out[23] = 240u;
 }
 
@@ -97,12 +98,19 @@ static void build_ppssdb(const pd_ext_engine_t *eng, uint8_t out[4]) {
 #endif
 
 #if FASTCHG_ENABLE_PD_EXT_BATTERY
-static uint8_t map_bat_ref(uint8_t ref) { return (ref >= 4u) ? (uint8_t)(ref - 4u) : ref; }
+static bool map_bat_ref(uint8_t ref, uint8_t *out_slot) {
+    if (ref >= 8u || !out_slot) { return false; }
+    *out_slot = (ref >= 4u) ? (uint8_t)(ref - 4u) : ref;
+    return true;
+}
 
-static uint32_t build_bsdo(const pd_ext_engine_t *eng, uint8_t slot) {
-    slot = map_bat_ref(slot);
+static uint32_t build_bsdo(const pd_ext_engine_t *eng, uint8_t ref) {
+    uint8_t slot = 0u;
     fastchg_battery_info_t bi;
     uint32_t info = 0u;
+    if (!map_bat_ref(ref, &slot)) {
+        return (0xFFFFu << 16) | (1u << 8);
+    }
     memset(&bi, 0, sizeof(bi));
     if (eng->bms && eng->bms->get_battery_info &&
         eng->bms->get_battery_info(eng->bms->ctx, slot, &bi) == FASTCHG_OK) {
@@ -119,10 +127,14 @@ static uint32_t build_bsdo(const pd_ext_engine_t *eng, uint8_t slot) {
     return (0xFFFFu << 16) | (1u << 8);
 }
 
-static void build_bcdb(const pd_ext_engine_t *eng, uint8_t slot, uint8_t out[9]) {
-    slot = map_bat_ref(slot);
+static void build_bcdb(const pd_ext_engine_t *eng, uint8_t ref, uint8_t out[9]) {
+    uint8_t slot = 0u;
     fastchg_battery_info_t bi;
     memset(out, 0, 9u);
+    if (!map_bat_ref(ref, &slot)) {
+        out[8] = 0x01u;
+        return;
+    }
     memset(&bi, 0, sizeof(bi));
     if (eng->bms && eng->bms->get_battery_info &&
         eng->bms->get_battery_info(eng->bms->ctx, slot, &bi) == FASTCHG_OK &&
@@ -145,22 +157,25 @@ static uint16_t build_midb(const pd_ext_engine_t *eng, uint8_t target, uint8_t r
     uint16_t pid = eng->cfg ? eng->cfg->pid : 0x5740u;
     uint16_t slen;
     memset(out, 0, 26u);
-    if (target == 1u && eng->bms && eng->bms->get_battery_info) {
+    if (target == 1u && ref < 8u && eng->bms && eng->bms->get_battery_info) {
         fastchg_battery_info_t bi;
+        uint8_t slot = (ref >= 4u) ? (uint8_t)(ref - 4u) : ref;
         memset(&bi, 0, sizeof(bi));
-        if (eng->bms->get_battery_info(eng->bms->ctx, (ref >= 4u) ? (uint8_t)(ref - 4u) : ref, &bi) == FASTCHG_OK &&
+        if (eng->bms->get_battery_info(eng->bms->ctx, slot, &bi) == FASTCHG_OK &&
             (bi.flags & FASTCHG_BAT_PRESENT) != 0u) {
             pd_le16_write(&out[0], bi.vid);
             pd_le16_write(&out[2], bi.pid);
-            slen = copy_str_bounded(&out[4], 22u, bi.serial);
-            return (uint16_t)(4u + slen);
+            slen = copy_str_bounded(&out[4], 21u, bi.serial);
+            out[4u + slen] = '\0';
+            return (uint16_t)(4u + slen + 1u);
         }
     }
     pd_le16_write(&out[0], vid);
     pd_le16_write(&out[2], pid);
-    slen = copy_str_bounded(&out[4], 22u,
+    slen = copy_str_bounded(&out[4], 21u,
                             (eng->cfg && eng->cfg->manufacturer_str) ? eng->cfg->manufacturer_str : "libfastchg-g0");
-    return (uint16_t)(4u + slen);
+    out[4u + slen] = '\0';
+    return (uint16_t)(4u + slen + 1u);
 }
 
 #endif
@@ -210,7 +225,7 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
             uint16_t pid = eng->cfg ? eng->cfg->pid : 0x5740u;
             uint32_t xid = eng->cfg ? eng->cfg->xid : 0u;
             if (cmd == PD_VDM_CMD_DISCOVER_ID) {
-                resp[0] = pd_svdm_hdr(PD_SID_USB_PD, 2u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
+                resp[0] = pd_svdm_hdr(PD_SID_USB_PD, 1u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
                 resp[1] = (1u << 31) | (1u << 30) | (2u << 27) | (uint32_t)vid;
                 resp[2] = xid;
                 resp[3] = ((uint32_t)pid << 16) | 0x0100u;
@@ -218,19 +233,19 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                 return true;
             }
             if (cmd == PD_VDM_CMD_DISCOVER_SVIDS) {
-                resp[0] = pd_svdm_hdr(PD_SID_USB_PD, 2u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
+                resp[0] = pd_svdm_hdr(PD_SID_USB_PD, 1u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
                 resp[1] = ((uint32_t)vid << 16);
                 (void)pd_prl_send_data(prl, FASTCHG_SOP, PD_DATA_VDM, resp, 2u);
                 return true;
             }
             if (cmd == PD_VDM_CMD_DISCOVER_MODES) {
-                resp[0] = pd_svdm_hdr(svid, 2u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
+                resp[0] = pd_svdm_hdr(svid, 1u, 0u, PD_VDM_CMDTYPE_ACK, cmd);
                 resp[1] = 1u;
                 (void)pd_prl_send_data(prl, FASTCHG_SOP, PD_DATA_VDM, resp, 2u);
                 return true;
             }
             if (cmd == PD_VDM_CMD_ENTER_MODE || cmd == PD_VDM_CMD_EXIT_MODE) {
-                resp[0] = pd_svdm_hdr(svid, 2u, (uint8_t)((vhdr >> 8) & 7u), PD_VDM_CMDTYPE_ACK, cmd);
+                resp[0] = pd_svdm_hdr(svid, 1u, (uint8_t)((vhdr >> 8) & 7u), PD_VDM_CMDTYPE_ACK, cmd);
                 (void)pd_prl_send_data(prl, FASTCHG_SOP, PD_DATA_VDM, resp, 1u);
                 return true;
             }
@@ -270,7 +285,8 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
             case PD_CTRL_GET_COUNTRY_CODES: {
                 uint8_t buf[4];
                 uint16_t cc = eng->cfg ? eng->cfg->country_code : ((uint16_t)'C' << 8 | (uint16_t)'N');
-                buf[0] = 4u; buf[1] = 0u; buf[2] = (uint8_t)(cc & 0xFFu); buf[3] = (uint8_t)(cc >> 8);
+                /* USB PD 3.1 Table 6-61: Byte 0 = Number of Country Codes (1) */
+                buf[0] = 1u; buf[1] = 0u; buf[2] = (uint8_t)(cc >> 8); buf[3] = (uint8_t)(cc & 0xFFu);
                 (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_COUNTRY_CODES, buf, 4u);
                 return true;
             }
@@ -302,7 +318,7 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                 uint8_t ilen = (eng->cfg && eng->cfg->country_info && eng->cfg->country_info_len <= 16u)
                                    ? eng->cfg->country_info_len : 2u;
                 memset(buf, 0, sizeof(buf));
-                buf[0] = (uint8_t)(cc & 0xFFu); buf[1] = (uint8_t)(cc >> 8);
+                buf[0] = (uint8_t)(cc >> 8); buf[1] = (uint8_t)(cc & 0xFFu);
                 if (eng->cfg && eng->cfg->country_info && eng->cfg->country_info_len <= 16u) {
                     memcpy(&buf[4], eng->cfg->country_info, ilen);
                 } else {
@@ -351,10 +367,10 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                     eng->peer_bat[0].flags = f;
                 }
                 return true;
+#endif
             case PD_DATA_ALERT:
                 if (msg->data_len >= 4u) { eng->last_rx_ado = pd_le32_read(msg->data); }
                 return true;
-#endif
             default: return false;
         }
     }
@@ -385,14 +401,14 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                 return true;
             }
             case PD_EXT_SRC_CAP_EXT:
-                if (msg->data_len >= 25u) {
+                if (msg->data_len >= 24u) {
                     eng->peer_info.vid = pd_le16_read(&msg->data[0]);
                     eng->peer_info.pid = pd_le16_read(&msg->data[2]);
                     eng->peer_info.xid = pd_le32_read(&msg->data[4]);
                     eng->peer_info.fw_rev = msg->data[8];
                     eng->peer_info.hw_rev = msg->data[9];
                     eng->peer_info.pdp_w = msg->data[23];
-                    eng->peer_info.max_pdp_w = msg->data[24];
+                    eng->peer_info.max_pdp_w = (msg->data_len >= 25u) ? msg->data[24] : msg->data[23];
                 }
                 return true;
             case PD_EXT_SNK_CAP_EXT:
@@ -408,7 +424,7 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
 #endif
 #if FASTCHG_ENABLE_PD_EXT_STATUS
             case PD_EXT_STATUS:
-                if (msg->data_len >= 7u) {
+                if (msg->data_len >= 5u) {
                     eng->peer_info.temp_deci_c = (int16_t)((int16_t)msg->data[0] * 10);
                     eng->peer_info.event_flags = msg->data[3];
                     eng->peer_info.temp_status = msg->data[4];
@@ -443,8 +459,10 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
 #if FASTCHG_ENABLE_PD_EXT_STATUS
             case PD_EXT_PPS_STATUS:
                 if (msg->data_len >= 4u) {
-                    eng->peer_info.pps_out_mv = (uint16_t)(pd_le16_read(&msg->data[0]) * 20u);
-                    eng->peer_info.pps_out_ma = (uint16_t)((uint16_t)msg->data[2] * 50u);
+                    uint16_t rv = pd_le16_read(&msg->data[0]);
+                    uint32_t mv32 = (uint32_t)rv * 20u;
+                    eng->peer_info.pps_out_mv = (rv == 0xFFFFu) ? 0u : (uint16_t)((mv32 > 0xFFFFu) ? 0xFFFFu : mv32);
+                    eng->peer_info.pps_out_ma = (msg->data[2] == 0xFFu) ? 0u : (uint16_t)((uint16_t)msg->data[2] * 50u);
                     eng->peer_info.pps_flags = msg->data[3];
                 }
                 return true;
@@ -454,11 +472,12 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                 if (msg->data_len >= 4u) {
                     uint8_t n = (uint8_t)((msg->data_len - 2u) / 2u);
                     uint8_t i;
+                    if (msg->data[0] < n) { n = msg->data[0]; }
                     if (n > 2u) { n = 2u; }
                     eng->peer_info.country_count = n;
                     for (i = 0; i < n; ++i) {
                         eng->peer_info.country_codes[i] =
-                            (uint16_t)msg->data[2u + i * 2u] | ((uint16_t)msg->data[3u + i * 2u] << 8);
+                            ((uint16_t)msg->data[2u + i * 2u] << 8) | (uint16_t)msg->data[3u + i * 2u];
                     }
                 }
                 return true;
@@ -474,8 +493,9 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                 return true;
 #endif
 #if FASTCHG_ENABLE_PD_EPR
-            case PD_EXT_EPR_SRC_CAP:
-            case PD_EXT_EPR_SNK_CAP: {
+            case PD_EXT_EPR_SNK_CAP:
+                return true;
+            case PD_EXT_EPR_SRC_CAP: {
                 uint8_t cnt = (uint8_t)(msg->data_len / 4u);
                 uint8_t i;
                 if (cnt > FASTCHG_MAX_PDOS) { cnt = FASTCHG_MAX_PDOS; }
@@ -491,19 +511,23 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
             case PD_EXT_EXTENDED_CTRL:
                 if (msg->data_len >= 2u) {
                     uint8_t ec_type = msg->data[0];
-                    if (ec_type == PD_ECDB_EPR_KEEPALIVE) {
-                        uint8_t ack[2] = { PD_ECDB_EPR_KEEPALIVE_ACK, 0u };
-                        (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_EXTENDED_CTRL, ack, 2u);
+                    if (ec_type == PD_ECDB_EPR_KEEPALIVE_ACK) {
                         return true;
                     }
-                    if (ec_type == PD_ECDB_EPR_GET_SRC_CAP && peer_epr_pdos_out && peer_epr_cnt_io && *peer_epr_cnt_io > 0u) {
-                        uint8_t buf[FASTCHG_MAX_PDOS * 4u];
-                        uint8_t i, n = *peer_epr_cnt_io;
-                        for (i = 0; i < n && i < FASTCHG_MAX_PDOS; ++i) {
-                            pd_le32_write(&buf[(uint16_t)i * 4u], peer_epr_pdos_out[i].raw);
+                    if (ec_type == PD_ECDB_EPR_KEEPALIVE) {
+                        if (prl->prole != FASTCHG_ROLE_SOURCE) {
+                            (void)pd_prl_send_ctrl(prl, msg->sop, PD_CTRL_NOT_SUPPORTED);
+                            return true;
                         }
-                        (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_EPR_SRC_CAP, buf,
-                                              (uint16_t)n * 4u);
+                        {
+                            uint8_t ack[2] = { PD_ECDB_EPR_KEEPALIVE_ACK, 0u };
+                            (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_EXTENDED_CTRL, ack, 2u);
+                        }
+                        return true;
+                    }
+                    if (ec_type == PD_ECDB_EPR_GET_SRC_CAP) {
+                        /* Source role is handled in pd_pe.c; Sink role replies Not_Supported */
+                        (void)pd_prl_send_ctrl(prl, msg->sop, PD_CTRL_NOT_SUPPORTED);
                         return true;
                     }
                 }
@@ -517,7 +541,7 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                     /* Zero-copy reuse of prl->ext_buf[4..] (saves 260B RAM) */
                     eng->last_vdedb_hdr = vhdr;
                     eng->last_vdedb_len = plen;
-                    eng->last_vdedb_ptr = &prl->ext_buf[4];
+                    eng->last_vdedb_ptr = (prl->chunk_state == PRL_CHUNK_IDLE) ? &prl->ext_buf[4] : NULL;
                     if (eng->bms && eng->bms->on_vdedb_rx) {
                         (void)eng->bms->on_vdedb_rx(eng->bms->ctx, vhdr, &msg->data[4], plen);
                     }
@@ -528,6 +552,8 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                         if (eng->bms->get_vdedb_payload(eng->bms->ctx, vhdr, &resp[4],
                                                         (uint16_t)(FASTCHG_EXT_BUF_SIZE - 4u),
                                                         &rlen) == FASTCHG_OK) {
+                            if (rlen > FASTCHG_EXT_BUF_SIZE - 4u) { rlen = (uint16_t)(FASTCHG_EXT_BUF_SIZE - 4u); }
+                            eng->last_vdedb_ptr = NULL; eng->last_vdedb_len = 0u;
                             (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_VDEDB, resp, (uint16_t)(4u + rlen));
                         }
                     }
@@ -541,10 +567,19 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                     uint16_t rlen = 0u;
                     if (eng->cfg->on_security_msg(eng->cfg->ctx, msg->data, msg->data_len,
                                                   resp, FASTCHG_EXT_BUF_SIZE, &rlen) == FASTCHG_OK) {
+                        if (rlen > FASTCHG_EXT_BUF_SIZE) { rlen = FASTCHG_EXT_BUF_SIZE; }
                         (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_SECURITY_RESP, resp, rlen);
+                    } else {
+                        (void)pd_prl_send_ctrl(prl, msg->sop, PD_CTRL_NOT_SUPPORTED);
                     }
                 } else {
                     (void)pd_prl_send_ctrl(prl, msg->sop, PD_CTRL_NOT_SUPPORTED);
+                }
+                return true;
+            case PD_EXT_SECURITY_RESP:
+                if (eng->cfg && eng->cfg->on_security_msg) {
+                    uint16_t rlen = 0u;
+                    (void)eng->cfg->on_security_msg(eng->cfg->ctx, msg->data, msg->data_len, NULL, 0u, &rlen);
                 }
                 return true;
             case PD_EXT_FW_UPDATE_REQ:
@@ -553,10 +588,19 @@ bool pd_ext_handle_rx(pd_ext_engine_t *eng, pd_prl_t *prl, const pd_prl_msg_t *m
                     uint16_t rlen = 0u;
                     if (eng->cfg->on_fw_update_msg(eng->cfg->ctx, msg->data, msg->data_len,
                                                    resp, FASTCHG_EXT_BUF_SIZE, &rlen) == FASTCHG_OK) {
+                        if (rlen > FASTCHG_EXT_BUF_SIZE) { rlen = FASTCHG_EXT_BUF_SIZE; }
                         (void)pd_prl_send_ext(prl, msg->sop, PD_EXT_FW_UPDATE_RESP, resp, rlen);
+                    } else {
+                        (void)pd_prl_send_ctrl(prl, msg->sop, PD_CTRL_NOT_SUPPORTED);
                     }
                 } else {
                     (void)pd_prl_send_ctrl(prl, msg->sop, PD_CTRL_NOT_SUPPORTED);
+                }
+                return true;
+            case PD_EXT_FW_UPDATE_RESP:
+                if (eng->cfg && eng->cfg->on_fw_update_msg) {
+                    uint16_t rlen = 0u;
+                    (void)eng->cfg->on_fw_update_msg(eng->cfg->ctx, msg->data, msg->data_len, NULL, 0u, &rlen);
                 }
                 return true;
 #endif

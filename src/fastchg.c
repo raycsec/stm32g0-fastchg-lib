@@ -91,8 +91,16 @@ void fastchg_set_vendor_keys(fastchg_ctx_t *ctx, const fastchg_vendor_keys_t *ke
 
 #if FASTCHG_ENABLE_XIAOMI || FASTCHG_ENABLE_VOOC || FASTCHG_ENABLE_VIVO || FASTCHG_ENABLE_SCP
 fastchg_err_t fastchg_vendor_acquire(fastchg_ctx_t *ctx, fastchg_arena_owner_t owner) {
+    bool locked_dpdm = false;
     if (!ctx || !ctx->initialized) { return FASTCHG_ERR_NOT_READY; }
+    if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) {
+        return FASTCHG_ERR_INTERLOCK;
+    }
     if (ctx->interlock.arena_owner != FASTCHG_ARENA_NONE && ctx->interlock.arena_owner != owner) {
+        return FASTCHG_ERR_INTERLOCK;
+    }
+    if (owner == FASTCHG_ARENA_XIAOMI &&
+        fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_DPDM_BUS | FASTCHG_LOCK_SOURCE)) {
         return FASTCHG_ERR_INTERLOCK;
     }
 #if FASTCHG_ENABLE_DPDM
@@ -107,6 +115,7 @@ fastchg_err_t fastchg_vendor_acquire(fastchg_ctx_t *ctx, fastchg_arena_owner_t o
         if (err != FASTCHG_OK) { return err; }
         fastchg_interlock_set(&ctx->interlock, FASTCHG_LOCK_DPDM_BUS);
         ctx->interlock.dpdm_owner_proto = p;
+        locked_dpdm = true;
     }
 #endif
     memset(&ctx->vendor_arena, 0, sizeof(ctx->vendor_arena));
@@ -123,6 +132,13 @@ fastchg_err_t fastchg_vendor_acquire(fastchg_ctx_t *ctx, fastchg_arena_owner_t o
 #if FASTCHG_ENABLE_SCP
     if (owner == FASTCHG_ARENA_SCP) { vendor_scp_init(&ctx->vendor_arena.scp, ctx->dpdm.hw, &ctx->vendor_keys); return FASTCHG_OK; }
 #endif
+    if (locked_dpdm) {
+        fastchg_interlock_clear(&ctx->interlock, FASTCHG_LOCK_DPDM_BUS);
+        ctx->interlock.dpdm_owner_proto = FASTCHG_PROTO_NONE;
+#if FASTCHG_ENABLE_DPDM
+        if (ctx->dpdm.hw && ctx->dpdm.hw->set_mode) { (void)ctx->dpdm.hw->set_mode(ctx->dpdm.hw->ctx, FASTCHG_DPDM_MODE_HIZ); }
+#endif
+    }
     ctx->interlock.arena_owner = FASTCHG_ARENA_NONE;
     return FASTCHG_ERR_NO_SUPPORT;
 }
@@ -134,8 +150,15 @@ void fastchg_vendor_release(fastchg_ctx_t *ctx) {
         ctx->interlock.arena_owner == FASTCHG_ARENA_SCP) {
         fastchg_interlock_clear(&ctx->interlock, FASTCHG_LOCK_DPDM_BUS);
         ctx->interlock.dpdm_owner_proto = FASTCHG_PROTO_NONE;
+#if FASTCHG_ENABLE_DPDM
+        if (ctx->dpdm.hw && ctx->dpdm.hw->set_mode) { (void)ctx->dpdm.hw->set_mode(ctx->dpdm.hw->ctx, FASTCHG_DPDM_MODE_HIZ); }
+#endif
     }
-    memset(&ctx->vendor_arena, 0, sizeof(ctx->vendor_arena));
+    {
+        volatile uint8_t *vp = (volatile uint8_t *)&ctx->vendor_arena;
+        size_t i;
+        for (i = 0; i < sizeof(ctx->vendor_arena); ++i) { vp[i] = 0u; }
+    }
     ctx->interlock.arena_owner = FASTCHG_ARENA_NONE;
 }
 #endif
@@ -143,11 +166,12 @@ void fastchg_vendor_release(fastchg_ctx_t *ctx) {
 fastchg_err_t fastchg_dynamic_adjust(fastchg_ctx_t *ctx, uint32_t target_mv, uint32_t target_ma,
                                      uint16_t step_mv, uint16_t interval_ms) {
     if (!ctx || !ctx->initialized) { return FASTCHG_ERR_NOT_READY; }
+    if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) { return FASTCHG_ERR_INTERLOCK; }
     fastchg_clamp_sink_vi(&ctx->limits, &target_mv, &target_ma);
 
 #if FASTCHG_ENABLE_PLUGIN_API
     /* Route to registered external custom protocol plugin first if active */
-    if (ctx->ext_plugin) {
+    if (ctx->ext_plugin && ctx->ext_plugin_active) {
         const fastchg_plugin_t *pl = (const fastchg_plugin_t *)ctx->ext_plugin;
         if (pl->set_vi) {
             return pl->set_vi(pl->plugin_ctx, ctx, target_mv, target_ma);
@@ -181,6 +205,10 @@ fastchg_err_t fastchg_dynamic_adjust(fastchg_ctx_t *ctx, uint32_t target_mv, uin
 #if FASTCHG_ENABLE_PD && (FASTCHG_ENABLE_PD_PPS || FASTCHG_ENABLE_PD_AVS)
     if ((ctx->pe.flags & PE_FLAG_CONTRACT) != 0u) {
         return pd_pe_dynamic_adjust(&ctx->pe, target_mv, target_ma, step_mv, interval_ms);
+    }
+#elif FASTCHG_ENABLE_PD
+    if ((ctx->pe.flags & PE_FLAG_CONTRACT) != 0u) {
+        return pd_pe_request_power(&ctx->pe, target_mv, target_ma);
     }
 #endif
 #if FASTCHG_ENABLE_UFCS
@@ -218,8 +246,10 @@ fastchg_err_t fastchg_switch_mux_to_hub(fastchg_ctx_t *ctx) {
         if (err == FASTCHG_OK) { fastchg_interlock_set(&ctx->interlock, FASTCHG_LOCK_USB_HUB); }
         return err;
     }
+    return FASTCHG_ERR_NOT_READY;
+#else
+    return FASTCHG_ERR_NO_SUPPORT;
 #endif
-    return FASTCHG_OK;
 }
 
 static uint32_t min_u32(uint32_t a, uint32_t b) { return (a < b) ? a : b; }
@@ -255,7 +285,11 @@ static void fastchg_drain_isr_queue(fastchg_ctx_t *ctx) {
         }
 #if FASTCHG_ENABLE_PD
         else if (ev.type == FASTCHG_ISR_EV_PD_HARD_RESET) {
-            pd_prl_reset(&ctx->pe.prl);
+            pd_prl_on_phy_hard_reset(&ctx->pe.prl);
+        } else if (ev.type == FASTCHG_ISR_EV_PD_TX_DONE) {
+            pd_prl_on_phy_tx_done(&ctx->pe.prl, (fastchg_err_t)(int16_t)ev.arg0);
+        } else if (ev.type == FASTCHG_ISR_EV_CC_CHANGE) {
+            /* Wakeup signal only: pd_pe_tick() drives pd_typec_tick() so attach/detach edges are never missed */
         }
 #endif
     }
@@ -266,10 +300,41 @@ uint32_t fastchg_next_wakeup_ms(const fastchg_ctx_t *ctx, uint32_t now_ms) {
     if (!ctx || !ctx->initialized) { return FASTCHG_WAIT_FOREVER; }
     if (ctx->isr_q.head != ctx->isr_q.tail) { return 0u; }
 #if FASTCHG_ENABLE_PD
+    if (!ctx->pe.prl.tx_in_flight &&
+        ((ctx->pe.deferred_tx_flags != 0u && ctx->pe.prl.chunk_state == PRL_CHUNK_IDLE) ||
+         ctx->pe.prl.chunk_tx_pending || ctx->pe.prl.chunk_rx_req_pending)) {
+        return 0u;
+    }
+    if (ctx->pe.typec.state == TYPEC_STATE_ATTACH_WAIT_SNK || ctx->pe.typec.state == TYPEC_STATE_ATTACH_WAIT_SRC) {
+        next = min_u32(next, rem_ms(now_ms, ctx->pe.typec.state_ts_ms, PD_T_CC_DEBOUNCE_MS));
+    } else if (!ctx->pe.typec.attached && ctx->pe.typec.port_mode == TYPEC_PORT_DRP &&
+               (ctx->pe.typec.state == TYPEC_STATE_UNATTACHED_SNK || ctx->pe.typec.state == TYPEC_STATE_UNATTACHED_SRC)) {
+        next = min_u32(next, rem_ms(now_ms, ctx->pe.typec.toggle_ts_ms, 40u));
+    }
     if (ctx->pe.typec.attached || ctx->pe.state != PE_STATE_DISABLED) {
+        if (ctx->pe.typec.detach_debouncing) {
+            next = min_u32(next, rem_ms(now_ms, ctx->pe.typec.state_ts_ms, PD_T_PD_DEBOUNCE_MS));
+        }
+        if (ctx->pe.state != PE_SNK_READY && ctx->pe.state != PE_SRC_READY &&
+            ctx->pe.state != PE_SRC_DISABLED && ctx->pe.state != PE_STATE_DISABLED) {
+            next = min_u32(next, 10u);
+        }
         if (ctx->pe.prl.tx_in_flight) {
             next = min_u32(next, ((int32_t)(ctx->pe.prl.tx_deadline_ms - now_ms) > 0) ? (ctx->pe.prl.tx_deadline_ms - now_ms) : 0u);
         }
+        if (ctx->pe.prl.chunk_state != PRL_CHUNK_IDLE) {
+            next = min_u32(next, ((int32_t)(ctx->pe.prl.chunk_deadline_ms - now_ms) > 0) ? (ctx->pe.prl.chunk_deadline_ms - now_ms) : 0u);
+        }
+#if FASTCHG_ENABLE_PD_BIST
+        if (ctx->pe.bist_active) {
+            next = min_u32(next, rem_ms(now_ms, ctx->pe.bist_ts_ms, 45u));
+        }
+#endif
+#if FASTCHG_ENABLE_PD_EXT_MSGS
+        if ((ctx->pe.flags & PE_FLAG_AUTO_INTERR) != 0u && !ctx->pe.prl.tx_in_flight) {
+            next = min_u32(next, 10u);
+        }
+#endif
 #if FASTCHG_ENABLE_PD_SOURCE
         if (ctx->pe.state == PE_SRC_BLEED_SAFE0V) {
             next = min_u32(next, rem_ms(now_ms, ctx->pe.bleed_start_ms, PD_T_SAFE0V_MS));
@@ -278,25 +343,47 @@ uint32_t fastchg_next_wakeup_ms(const fastchg_ctx_t *ctx, uint32_t now_ms) {
         }
 #endif
 #if FASTCHG_ENABLE_PD_PPS || FASTCHG_ENABLE_PD_AVS
-        if (ctx->pe.dyn_ramp.active) {
+        if (ctx->pe.dyn_ramp.active && ctx->pe.state == PE_SNK_READY && !ctx->pe.prl.tx_in_flight) {
             next = min_u32(next, rem_ms(now_ms, ctx->pe.dyn_ramp.last_step_ms, ctx->pe.dyn_ramp.interval_ms));
         }
         if ((ctx->pe.flags & PE_FLAG_PPS) != 0u) {
-            uint32_t pps_p = (ctx->pe.prl.prole == FASTCHG_ROLE_SOURCE) ? PD_T_PPS_TIMEOUT_MS : PD_T_PPS_REQUEST_MS;
-            next = min_u32(next, rem_ms(now_ms, ctx->pe.pps_hb_ts_ms, pps_p));
+            if (ctx->pe.prl.prole == FASTCHG_ROLE_SOURCE && ctx->pe.state == PE_SRC_READY) {
+                next = min_u32(next, rem_ms(now_ms, ctx->pe.pps_hb_ts_ms, PD_T_PPS_TIMEOUT_MS));
+            } else if (ctx->pe.prl.prole == FASTCHG_ROLE_SINK && ctx->pe.state == PE_SNK_READY && !ctx->pe.prl.tx_in_flight) {
+                next = min_u32(next, rem_ms(now_ms, ctx->pe.pps_hb_ts_ms, PD_T_PPS_REQUEST_MS));
+            }
         }
 #endif
 #if FASTCHG_ENABLE_PD_EPR
         if ((ctx->pe.flags & PE_FLAG_EPR) != 0u) {
-            uint32_t epr_p = (ctx->pe.prl.prole == FASTCHG_ROLE_SOURCE) ? PD_T_EPR_SRC_TIMEOUT_MS : PD_T_EPR_KEEPALIVE_MS;
-            next = min_u32(next, rem_ms(now_ms, ctx->pe.epr_hb_ts_ms, epr_p));
+            if (ctx->pe.prl.prole == FASTCHG_ROLE_SOURCE && ctx->pe.state == PE_SRC_READY) {
+                next = min_u32(next, rem_ms(now_ms, ctx->pe.epr_hb_ts_ms, PD_T_EPR_SRC_TIMEOUT_MS));
+            } else if (ctx->pe.prl.prole == FASTCHG_ROLE_SINK && ctx->pe.state == PE_SNK_READY &&
+                       !ctx->pe.prl.tx_in_flight && ctx->pe.prl.chunk_state == PRL_CHUNK_IDLE) {
+                next = min_u32(next, rem_ms(now_ms, ctx->pe.epr_hb_ts_ms, PD_T_EPR_KEEPALIVE_MS));
+            }
         }
 #endif
     }
 #endif
 #if FASTCHG_ENABLE_DPDM
     if (ctx->dpdm.state != DPDM_STATE_IDLE) {
-        next = min_u32(next, 5u);
+#if FASTCHG_ENABLE_UFCS
+        if (ctx->dpdm.state == DPDM_STATE_UFCS_ACTIVE) {
+            uint32_t ufcs_p = (ctx->dpdm.ov.ufcs.wdt_ms >= 200u) ? (uint32_t)(ctx->dpdm.ov.ufcs.wdt_ms / 2u) : 500u;
+            next = min_u32(next, rem_ms(now_ms, ctx->dpdm.ov.ufcs.wdt_ts_ms, ufcs_p));
+        } else if (ctx->dpdm.state == DPDM_STATE_SRC_UFCS_ACTIVE) {
+            next = min_u32(next, rem_ms(now_ms, ctx->dpdm.ov.ufcs.wdt_ts_ms, ctx->dpdm.ov.ufcs.wdt_ms));
+        } else
+#endif
+        if (ctx->dpdm.state != DPDM_STATE_QC_READY) {
+            next = min_u32(next, 5u);
+        }
+#if FASTCHG_ENABLE_QC
+        else if (ctx->dpdm.ov.qc.pulses_pending != 0) {
+            next = min_u32(next, 2u);
+        }
+#endif
     }
 #endif
 #if FASTCHG_ENABLE_XIAOMI || FASTCHG_ENABLE_VOOC || FASTCHG_ENABLE_VIVO || FASTCHG_ENABLE_SCP
@@ -305,35 +392,89 @@ uint32_t fastchg_next_wakeup_ms(const fastchg_ctx_t *ctx, uint32_t now_ms) {
     }
 #endif
 #if FASTCHG_ENABLE_PLUGIN_API
-    if (ctx->ext_plugin) { next = min_u32(next, 10u); }
+    if (ctx->ext_plugin && ctx->ext_plugin_active) { next = min_u32(next, 10u); }
 #endif
     (void)now_ms; (void)min_u32; (void)rem_ms;
     return next;
 }
 
 void fastchg_poll(fastchg_ctx_t *ctx, uint32_t now_ms) {
+#if FASTCHG_ENABLE_PD
+    bool was_attached;
+#endif
     if (!ctx || !ctx->initialized) { return; }
     fastchg_drain_isr_queue(ctx);
 #if FASTCHG_ENABLE_PD
+    was_attached = ctx->pe.typec.attached;
     pd_pe_tick(&ctx->pe, now_ms);
+    if (was_attached && !ctx->pe.typec.attached) {
+#if FASTCHG_ENABLE_DPDM
+        dpdm_reset(&ctx->dpdm);
+#endif
+#if FASTCHG_ENABLE_XIAOMI || FASTCHG_ENABLE_VOOC || FASTCHG_ENABLE_VIVO || FASTCHG_ENABLE_SCP
+        fastchg_vendor_release(ctx);
+#endif
+#if FASTCHG_ENABLE_PLUGIN_API
+        if (ctx->ext_plugin && ctx->ext_plugin_active) {
+            const fastchg_plugin_t *pl = (const fastchg_plugin_t *)ctx->ext_plugin;
+            if (pl->stop) { pl->stop(pl->plugin_ctx, ctx); }
+            ctx->ext_plugin_active = false;
+        }
+#endif
+    }
 #endif
 #if FASTCHG_ENABLE_DPDM
     dpdm_tick(&ctx->dpdm, now_ms);
 #endif
-#if FASTCHG_ENABLE_XIAOMI
-    if (ctx->interlock.arena_owner == FASTCHG_ARENA_XIAOMI) { vendor_xiaomi_tick(&ctx->vendor_arena.xiaomi, now_ms); }
-#endif
-#if FASTCHG_ENABLE_VOOC
-    if (ctx->interlock.arena_owner == FASTCHG_ARENA_VOOC) { vendor_vooc_tick(&ctx->vendor_arena.vooc, now_ms); }
-#endif
-#if FASTCHG_ENABLE_VIVO
-    if (ctx->interlock.arena_owner == FASTCHG_ARENA_VIVO) { vendor_vivo_tick(&ctx->vendor_arena.vivo, now_ms); }
-#endif
-#if FASTCHG_ENABLE_SCP
-    if (ctx->interlock.arena_owner == FASTCHG_ARENA_SCP) { vendor_scp_tick(&ctx->vendor_arena.scp, now_ms); }
+#if FASTCHG_ENABLE_XIAOMI || FASTCHG_ENABLE_VOOC || FASTCHG_ENABLE_VIVO || FASTCHG_ENABLE_SCP
+    if (ctx->interlock.arena_owner != FASTCHG_ARENA_NONE &&
+        fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) {
+        fastchg_vendor_release(ctx);
+    }
 #endif
 #if FASTCHG_ENABLE_PLUGIN_API
-    if (ctx->ext_plugin) {
+    if (ctx->ext_plugin && ctx->ext_plugin_active &&
+        fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) {
+        const fastchg_plugin_t *pl = (const fastchg_plugin_t *)ctx->ext_plugin;
+        if (pl->stop) { pl->stop(pl->plugin_ctx, ctx); }
+        ctx->ext_plugin_active = false;
+    }
+#endif
+#if FASTCHG_ENABLE_XIAOMI
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_XIAOMI) {
+        vendor_xiaomi_tick(&ctx->vendor_arena.xiaomi, now_ms);
+        if (ctx->vendor_arena.xiaomi.state == XIAOMI_STATE_ERROR) { fastchg_vendor_release(ctx); }
+    }
+#endif
+#if FASTCHG_ENABLE_VOOC
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_VOOC) {
+        if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_USB_HUB | FASTCHG_LOCK_PD_ACTIVE)) { fastchg_vendor_release(ctx); }
+        else {
+            vendor_vooc_tick(&ctx->vendor_arena.vooc, now_ms);
+            if (ctx->vendor_arena.vooc.state == VOOC_STATE_ERROR) { fastchg_vendor_release(ctx); }
+        }
+    }
+#endif
+#if FASTCHG_ENABLE_VIVO
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_VIVO) {
+        if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_USB_HUB | FASTCHG_LOCK_PD_ACTIVE)) { fastchg_vendor_release(ctx); }
+        else {
+            vendor_vivo_tick(&ctx->vendor_arena.vivo, now_ms);
+            if (ctx->vendor_arena.vivo.state == VIVO_STATE_ERROR) { fastchg_vendor_release(ctx); }
+        }
+    }
+#endif
+#if FASTCHG_ENABLE_SCP
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_SCP) {
+        if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_USB_HUB | FASTCHG_LOCK_PD_ACTIVE)) { fastchg_vendor_release(ctx); }
+        else {
+            vendor_scp_tick(&ctx->vendor_arena.scp, now_ms);
+            if (ctx->vendor_arena.scp.state == SCP_STATE_ERROR) { fastchg_vendor_release(ctx); }
+        }
+    }
+#endif
+#if FASTCHG_ENABLE_PLUGIN_API
+    if (ctx->ext_plugin && ctx->ext_plugin_active) {
         const fastchg_plugin_t *pl = (const fastchg_plugin_t *)ctx->ext_plugin;
         if (pl->tick) { pl->tick(pl->plugin_ctx, ctx, now_ms); }
     }
@@ -377,6 +518,14 @@ fastchg_err_t fastchg_run_policy(fastchg_ctx_t *ctx, fastchg_policy_decision_t *
 #if FASTCHG_ENABLE_DPDM
     dp_p = &ctx->dpdm;
 #endif
+    if (ctx->last_decision.chosen_proto == FASTCHG_PROTO_XIAOMI_VDM ||
+        ctx->last_decision.chosen_proto == FASTCHG_PROTO_OPPO_VOOC ||
+        ctx->last_decision.chosen_proto == FASTCHG_PROTO_OPPO_SUPERVOOC ||
+        ctx->last_decision.chosen_proto == FASTCHG_PROTO_VIVO_FC ||
+        ctx->last_decision.chosen_proto == FASTCHG_PROTO_HUAWEI_SCP) {
+        return fastchg_dynamic_adjust(ctx, ctx->last_decision.desired_vbus_mv,
+                                      ctx->last_decision.desired_ibus_ma, 0u, 0u);
+    }
     return fastchg_policy_apply(&ctx->last_decision, pe_p, dp_p);
 }
 #endif

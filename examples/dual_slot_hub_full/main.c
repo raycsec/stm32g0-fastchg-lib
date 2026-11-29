@@ -93,24 +93,27 @@ int main(void) {
     fastchg_set_vendor_keys(&fc, &keys);
 
     /* Configure global Sink/Source limits */
-    (void)fastchg_api_get_limits(&fc, &lim);
+    if (fastchg_api_get_limits(&fc, &lim) != FASTCHG_OK) { return 1; }
     lim.sink_max_mv = 48000u; lim.sink_max_ma = 5000u; lim.sink_max_mw = 240000u;
-    lim.source_max_mv = 48000u; lim.source_max_ma = 5000u;
-    (void)fastchg_api_set_limits(&fc, &lim);
+    lim.source_max_mv = 48000u; lim.source_max_ma = 5000u; lim.source_max_mw = 240000u;
+    if (fastchg_api_set_limits(&fc, &lim) != FASTCHG_OK) { return 1; }
 
     /* Verify anti-backfeed vSafe0V gate, then broadcast PD SPR+EPR 240W + UFCS 2.0 */
     if (fastchg_interlock_check_source_fet_enable(&fc.interlock, hw.vbus_mv, false) == FASTCHG_OK) {
         memset(&bcfg, 0, sizeof(bcfg));
         bcfg.budget_mw = 240000u; bcfg.enable_pps = true; bcfg.enable_spr_avs = true;
         bcfg.enable_epr = true; bcfg.enable_ufcs_src = true; bcfg.dpdm_adv = FASTCHG_PROTO_UFCS_2_0;
-        (void)fastchg_api_source_advertise(&fc, &bcfg);
+        if (fastchg_api_source_advertise(&fc, &bcfg) != FASTCHG_OK) { return 1; }
     }
 
     /* Release D+/D- bus, switch CH442E to USB Hub, run efficiency-optimal policy */
-    (void)fastchg_api_dpdm_reset(&fc);
-    (void)fastchg_api_switch_mux_to_hub(&fc);
+    if (fastchg_api_dpdm_reset(&fc) != FASTCHG_OK) { return 1; }
+    if (fastchg_api_switch_mux_to_hub(&fc) != FASTCHG_OK) { return 1; }
     fastchg_poll(&fc, 10u);
-    (void)fastchg_run_policy(&fc, &dec);
+    {
+        fastchg_err_t perr = fastchg_run_policy(&fc, &dec);
+        if (perr != FASTCHG_OK && perr != FASTCHG_ERR_NOT_READY && perr != FASTCHG_ERR_NO_SUPPORT) { return 1; }
+    }
 
     printf("dual_slot_hub_full: opt_target=%u mV / %u mA, dual=%d, mux=%u, ctx=%zu B\n",
            (unsigned)dec.desired_vbus_mv, (unsigned)dec.desired_ibus_ma,

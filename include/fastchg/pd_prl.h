@@ -12,7 +12,7 @@ typedef struct {
     uint16_t header;
     bool is_extended;
     uint16_t data_len;
-    uint8_t data[FASTCHG_EXT_BUF_SIZE];
+    const uint8_t *data;
 } pd_prl_msg_t;
 
 typedef void (*pd_prl_rx_cb_t)(void *owner, const pd_prl_msg_t *msg);
@@ -37,8 +37,8 @@ typedef struct {
     fastchg_power_role_t prole;
     fastchg_data_role_t drole;
 
-    bool tx_in_flight;
-    bool waiting_goodcrc;
+    volatile bool tx_in_flight;
+    volatile bool waiting_goodcrc;
     uint8_t tx_retry_cnt;
     uint8_t tx_max_retries;
     uint32_t tx_deadline_ms;
@@ -53,6 +53,10 @@ typedef struct {
     uint16_t chunk_total_len;
     uint16_t chunk_offset;
     uint32_t chunk_deadline_ms;
+    bool chunk_tx_pending;
+    uint8_t chunk_tx_pending_num;
+    bool chunk_rx_req_pending;
+    uint8_t chunk_rx_req_num;
     uint8_t ext_buf[FASTCHG_EXT_BUF_SIZE];
 
     pd_prl_rx_cb_t rx_cb;

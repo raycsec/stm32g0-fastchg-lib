@@ -26,11 +26,13 @@ void pd_decode_pdo(uint8_t pos, uint32_t raw, fastchg_pdo_info_t *out) {
             out->flags |= FASTCHG_PDO_FLAG_EPR;
         }
     } else if (top == 1u) {
+        uint32_t calc_ma;
         out->kind = FASTCHG_PDO_BATTERY;
         out->min_mv = (uint16_t)(((raw >> 10) & 0x3FFu) * 50u);
         out->max_mv = (uint16_t)(((raw >> 20) & 0x3FFu) * 50u);
         out->pdp_w = (uint16_t)(((raw & 0x3FFu) * 250u) / 1000u);
-        out->max_ma = (out->min_mv > 0u) ? (uint16_t)(((uint32_t)out->pdp_w * 1000000u) / out->min_mv) : 0u;
+        calc_ma = (out->min_mv > 0u) ? (((uint32_t)out->pdp_w * 1000000u) / out->min_mv) : 0u;
+        out->max_ma = (calc_ma > 65535u) ? 65535u : (uint16_t)calc_ma;
     } else if (top == 2u) {
         out->kind = FASTCHG_PDO_VARIABLE;
         out->min_mv = (uint16_t)(((raw >> 10) & 0x3FFu) * 50u);
@@ -55,9 +57,10 @@ void pd_decode_pdo(uint8_t pos, uint32_t raw, fastchg_pdo_info_t *out) {
             out->max_mv = (uint16_t)(((raw >> 17) & 0x1FFu) * 100u);
             out->min_mv = (uint16_t)(((raw >> 8) & 0xFFu) * 100u);
             out->pdp_w = (uint16_t)(raw & 0xFFu);
-            calc_ma = (out->max_mv > 0u) ? (((uint32_t)out->pdp_w * 1000000u) / out->max_mv) : 5000u;
-            out->max_ma = (calc_ma > 5000u) ? 5000u : (uint16_t)calc_ma;
-        } else {
+            (void)calc_ma;
+            /* USB PD 3.1/3.2: EPR AVS current limit is min(5A, PDP/V) dynamically per requested voltage */
+            out->max_ma = 5000u;
+        } else if (apdo_sub == 2u) {
             out->kind = FASTCHG_PDO_SPR_AVS;
             out->min_mv = 9000u;
             out->max_ma = (uint16_t)(((raw >> 10) & 0x3FFu) * 10u);
@@ -66,6 +69,8 @@ void pd_decode_pdo(uint8_t pos, uint32_t raw, fastchg_pdo_info_t *out) {
             out->pdp_w = (out->max_ma_hi > 0u)
                              ? (uint16_t)((20000u * (uint32_t)out->max_ma_hi) / 1000000u)
                              : (uint16_t)((15000u * (uint32_t)out->max_ma) / 1000000u);
+        } else {
+            out->raw = 0u; /* Reserved APDO subtype (3): invalidate */
         }
     }
 }
@@ -78,6 +83,12 @@ static uint32_t prl_now(const pd_prl_t *prl) {
     return (prl->time_ops && prl->time_ops->now_ms) ? prl->time_ops->now_ms(prl->time_ops->ctx) : 0u;
 }
 
+static void prl_reset_chunk(pd_prl_t *prl) {
+    prl->chunk_state = PRL_CHUNK_IDLE;
+    prl->chunk_tx_pending = false;
+    prl->chunk_rx_req_pending = false;
+}
+
 static fastchg_err_t prl_tx_raw(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *buf, uint16_t len, bool expect_gcrc) {
     fastchg_err_t err;
     if (!prl || !buf || len == 0u || len > FASTCHG_PD_MAX_RAW_LEN ||
@@ -87,7 +98,7 @@ static fastchg_err_t prl_tx_raw(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t 
     memset(prl->tx_raw_buf, 0, sizeof(prl->tx_raw_buf));
     {
         uint16_t i;
-        for (i = 0u; i < len; ++i) { prl->tx_raw_buf[i] = buf[i]; }
+        for (i = 0; i < len; ++i) { prl->tx_raw_buf[i] = buf[i]; }
     }
     prl->tx_last_sop = sop;
     prl->tx_last_len = len;
@@ -128,6 +139,9 @@ static fastchg_err_t prl_send_ext_chunk(pd_prl_t *prl, uint8_t chunk_num) {
     if (prl->chunk_offset > prl->chunk_total_len) {
         return FASTCHG_ERR_PROTOCOL;
     }
+    if (prl->tx_in_flight) {
+        return FASTCHG_ERR_BUSY;
+    }
     rem = (uint16_t)(prl->chunk_total_len - prl->chunk_offset);
     clen = (rem > PD_MAX_CHUNK_BYTES) ? PD_MAX_CHUNK_BYTES : rem;
     ndo = (uint8_t)((2u + clen + 3u) / 4u);
@@ -138,25 +152,34 @@ static fastchg_err_t prl_send_ext_chunk(pd_prl_t *prl, uint8_t chunk_num) {
     memset(raw, 0, sizeof(raw));
     hdr = pd_hdr_make(prl->chunk_msg_type, drole, prl->spec_rev, prole,
                       prl->tx_msg_id[idx], ndo, 1u);
-    {
-        uint8_t is_chunked = (prl->chunk_total_len > PD_MAX_CHUNK_BYTES) ? 1u : 0u;
-        ehdr = pd_exthdr_make(is_chunked, is_chunked ? chunk_num : 0u, 0u, prl->chunk_total_len);
-    }
+    /* USB PD 3.1 §6.2.1.2.1: Chunked-mode ports always set Chunked=1 even for single-chunk <=26B */
+    ehdr = pd_exthdr_make(1u, chunk_num, 0u, prl->chunk_total_len);
     pd_le16_write(&raw[0], hdr);
     pd_le16_write(&raw[2], ehdr);
     if (clen > 0u) {
         memcpy(&raw[4], &prl->ext_buf[prl->chunk_offset], clen);
     }
-    prl->chunk_offset = (uint16_t)(prl->chunk_offset + clen);
-    prl->chunk_num_cur = chunk_num;
-
-    if (prl->chunk_offset < prl->chunk_total_len) {
-        prl->chunk_state = PRL_CHUNK_TX_WAIT_REQ;
-        prl->chunk_deadline_ms = prl_now(prl) + PD_T_CHUNK_RESP_MS;
-    } else {
-        prl->chunk_state = PRL_CHUNK_IDLE;
+    {
+        uint16_t prev_off = prl->chunk_offset;
+        uint8_t prev_num = prl->chunk_num_cur;
+        pd_prl_chunk_state_t prev_st = prl->chunk_state;
+        fastchg_err_t err;
+        prl->chunk_offset = (uint16_t)(prl->chunk_offset + clen);
+        prl->chunk_num_cur = chunk_num;
+        if (prl->chunk_offset < prl->chunk_total_len) {
+            prl->chunk_state = PRL_CHUNK_TX_WAIT_REQ;
+            prl->chunk_deadline_ms = prl_now(prl) + PD_T_CHUNK_RESP_MS;
+        } else {
+            prl_reset_chunk(prl);
+        }
+        err = prl_tx_raw(prl, prl->chunk_sop, raw, (uint16_t)(2u + (uint16_t)ndo * 4u), true);
+        if (err != FASTCHG_OK) {
+            prl->chunk_offset = prev_off;
+            prl->chunk_num_cur = prev_num;
+            prl->chunk_state = prev_st;
+        }
+        return err;
     }
-    return prl_tx_raw(prl, prl->chunk_sop, raw, (uint16_t)(2u + (uint16_t)ndo * 4u), true);
 }
 
 static fastchg_err_t prl_send_chunk_req(pd_prl_t *prl, fastchg_sop_t sop, uint8_t ext_type, uint8_t next_chunk) {
@@ -164,9 +187,12 @@ static fastchg_err_t prl_send_chunk_req(pd_prl_t *prl, fastchg_sop_t sop, uint8_
     uint8_t idx = sop_idx(sop);
     uint8_t prole = (sop == FASTCHG_SOP) ? (uint8_t)prl->prole : 0u;
     uint8_t drole = (sop == FASTCHG_SOP) ? (uint8_t)prl->drole : 0u;
-    uint16_t hdr = pd_hdr_make(ext_type, drole, prl->spec_rev, prole, prl->tx_msg_id[idx], 1u, 1u);
-    uint16_t ehdr = pd_exthdr_make(1u, next_chunk, 1u, 0u);
-    memset(raw, 0, sizeof(raw));
+    uint16_t hdr, ehdr;
+    if (prl->tx_in_flight) {
+        return FASTCHG_ERR_BUSY;
+    }
+    hdr = pd_hdr_make(ext_type, drole, prl->spec_rev, prole, prl->tx_msg_id[idx], 1u, 1u);
+    ehdr = pd_exthdr_make(1u, next_chunk, 1u, 0u);
     pd_le16_write(&raw[0], hdr);
     pd_le16_write(&raw[2], ehdr);
     return prl_tx_raw(prl, sop, raw, 6u, true);
@@ -201,7 +227,9 @@ void pd_prl_reset(pd_prl_t *prl) {
     prl->rx_last_id[2] = -1;
     prl->tx_in_flight = false;
     prl->waiting_goodcrc = false;
-    prl->chunk_state = PRL_CHUNK_IDLE;
+    prl_reset_chunk(prl);
+    prl->chunk_tx_pending = false;
+    prl->chunk_rx_req_pending = false;
     prl->chunk_offset = 0u;
     prl->chunk_total_len = 0u;
 }
@@ -230,7 +258,16 @@ fastchg_err_t pd_prl_send_ctrl(pd_prl_t *prl, fastchg_sop_t sop, uint8_t ctrl_ty
     idx = sop_idx(sop);
     prole = (sop == FASTCHG_SOP) ? (uint8_t)prl->prole : 0u;
     drole = (sop == FASTCHG_SOP) ? (uint8_t)prl->drole : 0u;
-    if (prl->tx_in_flight) { return FASTCHG_ERR_BUSY; }
+    if (ctrl_type == PD_CTRL_SOFT_RESET) {
+        /* USB PD §6.8.1: Soft_Reset resets MessageIDCounter and clears in-flight TX/chunking */
+        prl->tx_msg_id[idx] = 0u;
+        prl->rx_last_id[idx] = -1;
+        prl->tx_in_flight = false;
+        prl->waiting_goodcrc = false;
+        prl_reset_chunk(prl);
+    } else if (prl->tx_in_flight || prl->chunk_state != PRL_CHUNK_IDLE) {
+        return FASTCHG_ERR_BUSY;
+    }
     pd_le16_write(raw, pd_hdr_make(ctrl_type, drole, prl->spec_rev, prole, prl->tx_msg_id[idx], 0u, 0u));
     return prl_tx_raw(prl, sop, raw, 2u, true);
 }
@@ -244,7 +281,7 @@ fastchg_err_t pd_prl_send_data(pd_prl_t *prl, fastchg_sop_t sop, uint8_t data_ty
     idx = sop_idx(sop);
     prole = (sop == FASTCHG_SOP) ? (uint8_t)prl->prole : 0u;
     drole = (sop == FASTCHG_SOP) ? (uint8_t)prl->drole : 0u;
-    if (prl->tx_in_flight) { return FASTCHG_ERR_BUSY; }
+    if (prl->tx_in_flight || prl->chunk_state != PRL_CHUNK_IDLE) { return FASTCHG_ERR_BUSY; }
     pd_le16_write(&raw[0], pd_hdr_make(data_type, drole, prl->spec_rev, prole, prl->tx_msg_id[idx], ndo, 0u));
     for (i = 0; i < ndo; ++i) {
         pd_le32_write(&raw[2u + (uint16_t)i * 4u], objs[i]);
@@ -282,6 +319,13 @@ fastchg_err_t pd_prl_send_cable_reset(pd_prl_t *prl) {
     if (!prl || !prl->ucpd || !prl->ucpd->tx_cable_reset) { return FASTCHG_ERR_INVALID_ARG; }
     prl->tx_msg_id[1] = 0u; prl->tx_msg_id[2] = 0u;
     prl->rx_last_id[1] = -1; prl->rx_last_id[2] = -1;
+    if (prl->tx_last_sop != FASTCHG_SOP) {
+        prl->tx_in_flight = false;
+        prl->waiting_goodcrc = false;
+    }
+    if (prl->chunk_sop != FASTCHG_SOP) {
+        prl_reset_chunk(prl);
+    }
     return prl->ucpd->tx_cable_reset(prl->ucpd->ctx);
 }
 
@@ -290,6 +334,8 @@ void pd_prl_on_phy_tx_done(pd_prl_t *prl, fastchg_err_t err) {
     if (err != FASTCHG_OK) {
         prl->tx_in_flight = false;
         prl->waiting_goodcrc = false;
+        prl_reset_chunk(prl);
+        prl->chunk_offset = 0u;
         if (prl->evt_cb) { prl->evt_cb(prl->cb_owner, err, false); }
     }
 }
@@ -339,7 +385,9 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
     if (is_ext == 0u && ndo == 0u && mtype == PD_CTRL_SOFT_RESET) {
         prl->rx_last_id[idx] = (int8_t)msg_id;
         prl->tx_msg_id[idx] = 0u;
-        prl->chunk_state = PRL_CHUNK_IDLE;
+        prl->tx_in_flight = false;
+        prl->waiting_goodcrc = false;
+        prl_reset_chunk(prl);
     } else if (prl->rx_last_id[idx] == (int8_t)msg_id) {
         return;
     } else {
@@ -359,20 +407,30 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
         req_c = pd_exthdr_req_chunk(ehdr);
         dsize = pd_exthdr_data_size(ehdr);
 
+        /* Reject malformed extended header combinations per USB PD §6.2.1.2 */
+        if ((chunked == 0u && req_c != 0u) ||
+            (chunked != 0u && req_c == 0u && dsize <= PD_MAX_CHUNK_BYTES && cnum != 0u)) {
+            prl->stat_rx_err++;
+            return;
+        }
+
         if (chunked != 0u && req_c != 0u) {
             if (prl->chunk_state == PRL_CHUNK_TX_WAIT_REQ &&
                 sop == prl->chunk_sop && mtype == prl->chunk_msg_type &&
                 cnum == (uint8_t)(prl->chunk_num_cur + 1u)) {
-                (void)prl_send_ext_chunk(prl, cnum);
+                if (prl_send_ext_chunk(prl, cnum) == FASTCHG_ERR_BUSY) {
+                    prl->chunk_tx_pending = true;
+                    prl->chunk_tx_pending_num = cnum;
+                }
             } else {
-                prl->chunk_state = PRL_CHUNK_IDLE;
+                prl_reset_chunk(prl);
                 prl->stat_rx_err++;
             }
             return;
         }
 
         if (dsize > FASTCHG_EXT_BUF_SIZE) {
-            prl->chunk_state = PRL_CHUNK_IDLE;
+            prl_reset_chunk(prl);
             prl->stat_rx_err++;
             return;
         }
@@ -384,19 +442,26 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
         avail = (uint16_t)((uint16_t)ndo * 4u - 2u);
         if (chunked == 0u || dsize <= PD_MAX_CHUNK_BYTES) {
             if (dsize > avail || len < (uint16_t)(4u + dsize)) { prl->stat_rx_err++; return; }
-            if (dsize > 0u) { memcpy(prl->ext_buf, &raw[4], dsize); }
-            else { memset(prl->ext_buf, 0, sizeof(prl->ext_buf)); }
+            /* Protect active chunked TX/RX buffer from being clobbered by a short extended packet */
+            if (prl->chunk_state == PRL_CHUNK_IDLE) {
+                if (dsize > 0u) { memcpy(prl->ext_buf, &raw[4], dsize); }
+                else { memset(prl->ext_buf, 0, sizeof(prl->ext_buf)); }
+            }
             memset(&msg, 0, sizeof(msg));
             msg.sop = sop;
             msg.header = hdr;
             msg.is_extended = true;
             msg.data_len = dsize;
-            if (dsize > 0u) { memcpy(msg.data, prl->ext_buf, dsize); }
+            msg.data = (dsize > 0u) ? &raw[4] : NULL;
             if (prl->rx_cb) { prl->rx_cb(prl->cb_owner, &msg); }
             return;
         }
 
         if (cnum == 0u) {
+            if (prl->chunk_state == PRL_CHUNK_TX_WAIT_REQ) {
+                prl->stat_rx_err++;
+                return;
+            }
             prl->chunk_state = PRL_CHUNK_RX_WAIT_CHUNK;
             prl->chunk_sop = sop;
             prl->chunk_msg_type = mtype;
@@ -408,7 +473,7 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
                 sop != prl->chunk_sop || mtype != prl->chunk_msg_type ||
                 cnum != (uint8_t)(prl->chunk_num_cur + 1u) ||
                 dsize != prl->chunk_total_len) {
-                prl->chunk_state = PRL_CHUNK_IDLE;
+                prl_reset_chunk(prl);
                 prl->chunk_offset = 0u;
                 prl->stat_rx_err++;
                 return;
@@ -420,7 +485,7 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
             uint16_t rem = (uint16_t)(prl->chunk_total_len - prl->chunk_offset);
             uint16_t copy_n = (rem > PD_MAX_CHUNK_BYTES) ? PD_MAX_CHUNK_BYTES : rem;
             if (copy_n > avail || len < (uint16_t)(4u + copy_n) || (uint32_t)prl->chunk_offset + copy_n > FASTCHG_EXT_BUF_SIZE) {
-                prl->chunk_state = PRL_CHUNK_IDLE;
+                prl_reset_chunk(prl);
                 prl->chunk_offset = 0u;
                 prl->stat_rx_err++;
                 return;
@@ -431,17 +496,20 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
 
         if (prl->chunk_offset < prl->chunk_total_len) {
             prl->chunk_deadline_ms = prl_now(prl) + PD_T_CHUNK_RESP_MS;
-            (void)prl_send_chunk_req(prl, sop, mtype, (uint8_t)(prl->chunk_num_cur + 1u));
+            if (prl_send_chunk_req(prl, sop, mtype, (uint8_t)(prl->chunk_num_cur + 1u)) == FASTCHG_ERR_BUSY) {
+                prl->chunk_rx_req_pending = true;
+                prl->chunk_rx_req_num = (uint8_t)(prl->chunk_num_cur + 1u);
+            }
             return;
         }
 
-        prl->chunk_state = PRL_CHUNK_IDLE;
+        prl_reset_chunk(prl);
         memset(&msg, 0, sizeof(msg));
         msg.sop = sop;
         msg.header = hdr;
         msg.is_extended = true;
         msg.data_len = prl->chunk_total_len;
-        memcpy(msg.data, prl->ext_buf, prl->chunk_total_len);
+        msg.data = prl->ext_buf;
         if (prl->rx_cb) { prl->rx_cb(prl->cb_owner, &msg); }
         return;
     }
@@ -452,7 +520,7 @@ void pd_prl_on_phy_rx(pd_prl_t *prl, fastchg_sop_t sop, const uint8_t *raw, uint
     msg.is_extended = false;
     msg.data_len = (uint16_t)((uint16_t)ndo * 4u);
     if (msg.data_len > 0u) {
-        memcpy(msg.data, &raw[2], msg.data_len);
+        msg.data = (msg.data_len > 0u) ? &raw[2] : NULL;
     }
     if (prl->rx_cb) {
         prl->rx_cb(prl->cb_owner, &msg);
@@ -473,12 +541,23 @@ void pd_prl_tick(pd_prl_t *prl, uint32_t now_ms) {
         } else {
             prl->tx_in_flight = false;
             prl->waiting_goodcrc = false;
-            prl->chunk_state = PRL_CHUNK_IDLE;
+            prl_reset_chunk(prl);
             if (prl->evt_cb) { prl->evt_cb(prl->cb_owner, FASTCHG_ERR_TIMEOUT, false); }
         }
     }
+    if (!prl->tx_in_flight && prl->chunk_state != PRL_CHUNK_IDLE) {
+        if (prl->chunk_tx_pending) {
+            prl->chunk_tx_pending = false;
+            (void)prl_send_ext_chunk(prl, prl->chunk_tx_pending_num);
+        } else if (prl->chunk_rx_req_pending) {
+            prl->chunk_rx_req_pending = false;
+            (void)prl_send_chunk_req(prl, prl->chunk_sop, prl->chunk_msg_type, prl->chunk_rx_req_num);
+        }
+    }
     if (prl->chunk_state != PRL_CHUNK_IDLE && (int32_t)(now_ms - prl->chunk_deadline_ms) >= 0) {
-        prl->chunk_state = PRL_CHUNK_IDLE;
+        prl_reset_chunk(prl);
+        prl->chunk_tx_pending = false;
+        prl->chunk_rx_req_pending = false;
         prl->chunk_offset = 0u;
         prl->stat_rx_err++;
         if (prl->evt_cb) { prl->evt_cb(prl->cb_owner, FASTCHG_ERR_TIMEOUT, false); }

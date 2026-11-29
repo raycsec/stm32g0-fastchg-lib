@@ -16,5 +16,11 @@ jobs:
         run: cmake --build build --parallel
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure
-      - name: Stripped Vendor-Off Build Audit
-        run: make clean && make stripped_size
+      - name: ASan + UBSan Suite
+        run: make clean && make asan
+      - name: GCC -fanalyzer Static Analysis
+        run: make analyzer
+      - name: Hardware CRC Static Link & Non-SIM Port Audit
+        run: make hw_crc_test && make non_sim_port
+      - name: Compile-Time Negative Interlocks & Footprint Matrix
+        run: make negative_interlocks && make stripped_size && make profile_matrix

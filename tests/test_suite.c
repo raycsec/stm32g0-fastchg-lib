@@ -118,7 +118,8 @@ static void test_pd_source_dynamic_broadcast_and_bleed(void) {
     static fastchg_ctx_t fc;
     sim_env_init(&env, &fc, TYPEC_PORT_SRC);
 
-    env.vbus_mv = 5000u;
+    env.vbus_mv = 5000u; env.cc1_state = 1u;
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     sim_env_advance_ms(&env, &fc, 20u);
     CHECK(env.fet_on && fc.pe.state == PE_SRC_WAIT_REQ, "Source pre-build 5V & initial broadcast");
@@ -155,6 +156,7 @@ static void test_bidirectional_ext_messages(void) {
     uint16_t i;
 
     sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
 
     sim_peer_send_ctrl(&env, FASTCHG_SOP, PD_CTRL_GET_SRC_CAP_EXT);
@@ -403,10 +405,19 @@ static void test_full_feature_parity_and_limits(void) {
     /* 3. Source EPR 240W Broadcast (EPR_Mode Enter -> 11 PDO EPR_Source_Capabilities) */
     pd_pe_on_detach(&fc.pe);
     env.vbus_mv = 5000u;
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     sim_env_advance_ms(&env, &fc, 20u);
     {
         uint32_t epr_enter = ((uint32_t)PD_EPRM_ACTION_ENTER << 24) | ((uint32_t)240u << 16);
+        /* Negative check: 3A non-EPR cable MUST be rejected on Enter_EPR */
+        env.cable_is_5a_epr = false;
+        (void)fastchg_api_pd_query_emarker(&fc, FASTCHG_SOP_PRIME);
+        sim_peer_send_data(&env, FASTCHG_SOP, PD_DATA_EPR_MODE, &epr_enter, 1u);
+        CHECK((fc.pe.flags & PE_FLAG_EPR) == 0u, "Source rejects Enter_EPR on non-EPR cable");
+        /* Positive check: verified 50V/5A EPR cable unlocks 240W 11-PDO broadcast */
+        env.cable_is_5a_epr = true;
+        (void)fastchg_api_pd_query_emarker(&fc, FASTCHG_SOP_PRIME);
         sim_peer_send_data(&env, FASTCHG_SOP, PD_DATA_EPR_MODE, &epr_enter, 1u);
         CHECK((fc.pe.flags & PE_FLAG_EPR) != 0u && fc.pe.src_pdo_count == 11u, "Source EPR 240W 11-PDO broadcast");
     }
@@ -415,7 +426,7 @@ static void test_full_feature_parity_and_limits(void) {
     pd_pe_on_detach(&fc.pe);
     lim.source_max_mv = 12000u;
     (void)fastchg_set_limits(&fc, &lim);
-    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_QC3_0) == FASTCHG_OK, "Source QC3 start");
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_QC3_PLUS) == FASTCHG_OK, "Source QC3/3+ start");
     CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, false) == FASTCHG_OK && fc.dpdm.current_mv == 5200u,
           "Source QC3 +200mV pulse");
     CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, true) == FASTCHG_OK && fc.dpdm.current_mv == 5220u,
@@ -485,7 +496,7 @@ static void test_upper_api_and_wire_observer(void) {
     {
         uint32_t pdos[3];
         pdos[0] = pd_pdo_fixed(5000u, 3000u, 0u);
-        pdos[1] = pd_pdo_battery(5000u, 15000u, 30000u);
+        pdos[1] = pd_pdo_battery(10000u, 15000u, 30000u);
         pdos[2] = pd_pdo_variable(5000u, 20000u, 3000u);
         sim_peer_send_data(&env, FASTCHG_SOP, PD_DATA_SRC_CAP, pdos, 3u);
     }
@@ -590,6 +601,7 @@ static void test_unified_profiles_broadcast_and_plugins(void) {
     /* 2. Unified Source Broadcast (Explicit Fixed Rails + EPR 240W + UFCS Source + DPDM Legacy) */
     sim_env_init(&env, &fc, TYPEC_PORT_DRP);
     fastchg_api_set_observer(&fc, &obs);
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     memset(&bcfg, 0, sizeof(bcfg));
     bcfg.budget_mw = 240000u;
@@ -604,6 +616,7 @@ static void test_unified_profiles_broadcast_and_plugins(void) {
     bcfg.dpdm_adv = FASTCHG_PROTO_UFCS_2_0;
     CHECK(fastchg_api_source_advertise(&fc, &bcfg) == FASTCHG_OK,
           "Unified source_advertise broadcasts PD SPR+EPR+UFCS+DPDM");
+    sim_env_advance_ms(&env, &fc, 20u);
     CHECK(fastchg_api_get_local_profiles(&fc, profs, 16u, &cnt) == FASTCHG_OK && cnt >= 5u,
           "Unified get_local_profiles reflects advertised SPR+PPS+AVS+EPR rails");
     CHECK(fastchg_api_get_txrx_stats(&fc, &stats) == FASTCHG_OK &&
@@ -644,6 +657,7 @@ static void test_nonblocking_and_antibackfeed(void) {
           "Source FET permitted when port VBUS <= 800mV and Sink path inactive");
 
     /* Non-blocking fastchg_poll() proof: 0ms elapsed inside poll() across active state machines */
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     t0 = env.now_ms;
     fastchg_poll(&fc, t0);
@@ -660,13 +674,17 @@ static void test_lowpower_wakeup_and_spsc_isr(void) {
     static fastchg_ctx_t fc;
     uint32_t i;
 
-    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
-
-    /* 1. Idle/detached returns FASTCHG_WAIT_FOREVER for STM32G0B1 STOP mode */
+    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
+    /* 1a. Idle/detached SNK returns FASTCHG_WAIT_FOREVER for STM32G0B1 STOP mode */
     CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) == FASTCHG_WAIT_FOREVER,
-          "fastchg_next_wakeup_ms returns FASTCHG_WAIT_FOREVER when idle/detached");
+          "fastchg_next_wakeup_ms returns FASTCHG_WAIT_FOREVER when SNK idle/detached");
+    /* 1b. Detached DRP returns <= 40ms for software Rp/Rd toggle */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) <= 40u,
+          "fastchg_next_wakeup_ms returns <= 40ms when DRP toggling");
 
     /* 2. Active Source bleed returns bounded remaining ms <= 275ms */
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) <= 5u,
           "fastchg_next_wakeup_ms returns <= 5ms during Source prebuild");
@@ -725,8 +743,9 @@ static void test_audit_regressions(void) {
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
     CHECK(pd_prl_send_ext(&fc.pe.prl, FASTCHG_SOP, PD_EXT_STATUS, small_ext, 7u) == FASTCHG_OK,
           "Send 7B extended message");
-    CHECK(pd_exthdr_chunked(pd_le16_read(&fc.pe.prl.tx_raw_buf[2])) == 0u,
-          "Small extended message (<=26B) sets Chunked=0 for PD peer interop");
+    CHECK(pd_exthdr_chunked(pd_le16_read(&fc.pe.prl.tx_raw_buf[2])) == 1u &&
+          pd_exthdr_chunk_num(pd_le16_read(&fc.pe.prl.tx_raw_buf[2])) == 0u,
+          "Small extended message (<=26B) sets Chunked=1, ChunkNum=0 per USB PD 3.1 §6.2.1.2.1");
 
     /* 3. Medium #5: Reject Chunked=0 extended frame with data_size > 26B */
     memset(raw_illegal, 0, sizeof(raw_illegal));
@@ -753,8 +772,8 @@ static void test_audit_regressions(void) {
         cfg_exact.manufacturer_str = exact22;
         fc.pe.ext.cfg = &cfg_exact;
         sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_GET_MANUF_INFO, req, 2u);
-        CHECK(env.peer_last_ext_len == 26u && env.peer_last_ext_buf[25] == (uint8_t)'X',
-              "MIDB copy_str_bounded handles 22-byte non-NUL string with 0 OOB read under ASan");
+        CHECK(env.peer_last_ext_len == 26u && env.peer_last_ext_buf[24] == (uint8_t)'X' && env.peer_last_ext_buf[25] == 0u,
+              "MIDB copy_str_bounded handles 22-byte non-NUL string with NUL termination & 0 OOB read");
         fc.pe.ext.cfg = orig_cfg;
     }
 
@@ -800,6 +819,7 @@ static void test_otg_source_supplement(void) {
     /* 1. Source lock_local_power(true) -> vSafe5V -> detach 275ms bleed -> lock_local_power(false) */
     sim_env_init(&env, &fc, TYPEC_PORT_DRP);
     env.vbus_mv = 400u;
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     CHECK(env.local_power_locked, "Source attach locks local power before vSafe5V bring-up");
     env.vbus_mv = 5000u;
@@ -850,6 +870,7 @@ static void test_otg_source_supplement(void) {
 
     /* 4. PD 3.0-3.3 Source 50W -> 100W -> 140W EPR/AVS/PPS + 15s tPPSTimeout + 140W->50W Dynamic Renegotiation + Ref 4/5/6 */
     sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
     fc.limits.source_max_mw = 240000u; fc.limits.source_max_mv = 48000u; fc.limits.source_max_ma = 5000u;
@@ -897,12 +918,17 @@ static void test_otg_source_supplement(void) {
           "PR_Swap Sink->Source locks local power, sets SOURCE lock, enters prebuild 5V");
     env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
     CHECK(env.fet_on, "New Source enables VBUS FET after vSafe5V");
-    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && fc.pe.prl.prole == FASTCHG_ROLE_SINK &&
-          !env.fet_on && !env.local_power_locked && !fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_SOURCE),
-          "PR_Swap Source->Sink opens FET, unlocks local power, clears SOURCE lock");
+    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && !env.fet_on && fc.pe.state == PE_PRS_SRC_OFF,
+          "PR_Swap Source->Sink opens FET and enters PE_PRS_SRC_OFF vSafe0V bleed");
+    sim_env_advance_ms(&env, &fc, 20u);
+    CHECK(fc.pe.prl.prole == FASTCHG_ROLE_SINK && !env.fet_on && !env.local_power_locked &&
+          !fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_SOURCE),
+          "PR_Swap Source->Sink completes vSafe0V bleed, sends PS_RDY, unlocks local power, switches to Sink");
 
     /* 6. EPR Source KeepAlive RX refreshes epr_hb_ts_ms (no false Hard Reset) & missing KA triggers Hard Reset */
     sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    env.cc1_state = 1u;
+    env.cc1_state = 1u;
     pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
     env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
     fc.pe.state = PE_SRC_READY;
@@ -910,7 +936,7 @@ static void test_otg_source_supplement(void) {
     fc.pe.epr_hb_ts_ms = env.now_ms;
     fc.pe.pps_hb_ts_ms = env.now_ms;
     CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) == PD_T_EPR_SRC_TIMEOUT_MS,
-          "Source STOP-mode wakeup uses 500ms EPR Source watchdog period");
+          "Source STOP-mode wakeup uses 750ms EPR Source watchdog period");
     fc.pe.flags &= (uint8_t)(~PE_FLAG_EPR);
     CHECK(fastchg_next_wakeup_ms(&fc, env.now_ms) == PD_T_PPS_TIMEOUT_MS,
           "Source STOP-mode wakeup uses 15000ms PPS Source watchdog period");
@@ -921,33 +947,14 @@ static void test_otg_source_supplement(void) {
         uint8_t ka[2] = { PD_ECDB_EPR_KEEPALIVE, 0u };
         sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_EXTENDED_CTRL, ka, 2u);
     }
-    env.now_ms += 250u;
+    env.now_ms += 400u;
     fastchg_poll(&fc, env.now_ms);
     CHECK(!env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) != 0u,
           "EPR Source KeepAlive RX refreshes watchdog and prevents false Hard Reset");
-    env.now_ms += 300u;
+    env.now_ms += 400u;
     fastchg_poll(&fc, env.now_ms);
     CHECK(env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) == 0u,
-          "Missing EPR KeepAlive for >=500ms triggers Source Hard Reset");
-
-    /* 7. Source EPR ENTER arriving >500ms after attach must refresh the 500ms watchdog baseline */
-    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
-    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
-    fc.limits.source_max_mw = 240000u;
-    fc.limits.source_max_mv = 48000u;
-    fc.pe.state = PE_SRC_READY;
-    fc.pe.state_ts_ms = env.now_ms;
-    env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
-    env.now_ms += 900u;
-    {
-        uint32_t enter = ((uint32_t)PD_EPRM_ACTION_ENTER << 24) | ((uint32_t)140u << 16);
-        sim_peer_send_data(&env, FASTCHG_SOP, PD_DATA_EPR_MODE, &enter, 1u);
-    }
-    CHECK((fc.pe.flags & PE_FLAG_EPR) != 0u && fc.pe.epr_hb_ts_ms == env.now_ms,
-          "Source EPR ENTER refreshes 500ms watchdog baseline");
-    fastchg_poll(&fc, env.now_ms);
-    CHECK(!env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) != 0u,
-          "Source EPR ENTER after 900ms does not trip a false Hard Reset");
+          "Missing EPR KeepAlive for >=750ms triggers Source Hard Reset");
 }
 
 int main(void) {

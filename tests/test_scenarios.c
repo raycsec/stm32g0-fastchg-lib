@@ -98,9 +98,11 @@ static void scenario_live_role_reversal(void) {
     env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
     CHECK(env.fet_on, "S3: Source FET closed at vSafe5V");
 
-    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK &&
-          fc.pe.prl.prole == FASTCHG_ROLE_SINK && !env.fet_on && !env.local_power_locked,
-          "S3: PR_Swap Source->Sink opens FET and restores external power priority");
+    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && !env.fet_on && fc.pe.state == PE_PRS_SRC_OFF,
+          "S3: PR_Swap Source->Sink opens FET and begins vSafe0V bleed");
+    sim_env_advance_ms(&env, &fc, 20u);
+    CHECK(fc.pe.prl.prole == FASTCHG_ROLE_SINK && !env.fet_on && !env.local_power_locked,
+          "S3: PR_Swap Source->Sink completes vSafe0V bleed and restores external power priority");
 }
 
 /* Scenario 4: USB 2.0 Data Enumeration + CH442E Mux Interlock */
@@ -203,13 +205,100 @@ static void scenario_boundaries_and_tick_wraparound(void) {
 
     /* 6d. QC 3.0/3+ upper & lower bounds clamping */
     sim_env_init(&env, &fc, TYPEC_PORT_DRP);
-    (void)dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_QC3_0);
+    (void)dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_QC3_PLUS);
     fc.dpdm.current_mv = 20000u;
     CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, false) == FASTCHG_OK && fc.dpdm.current_mv == 20000u,
           "S6: QC 3.0 upper bound clamped at 20000mV");
     fc.dpdm.current_mv = 3600u;
-    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, false, true) == FASTCHG_OK && fc.dpdm.current_mv == 3600u,
-          "S6: QC 3+ lower bound clamped at 3600mV");
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, false, false) == FASTCHG_OK && fc.dpdm.current_mv == 3600u,
+          "S6: QC 3.0 lower bound clamped at 3600mV");
+    fc.dpdm.current_mv = 3300u;
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, false, true) == FASTCHG_OK && fc.dpdm.current_mv == 3300u,
+          "S6: QC 3+ lower bound clamped at 3300mV");
+}
+
+
+/* Scenario 7: Multi-agent audit hardening regressions (security, interlocks, PD/Type-C/DPDM) */
+static void scenario_audit_hardening_regressions(void) {
+    static sim_env_t env;
+    static fastchg_ctx_t fc;
+
+    /* 7a. BC 1.2 DCP-only Source port MUST NOT escalate to QC 2.0/3.0 after 1.25s hold */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_BC12_DCP) == FASTCHG_OK,
+          "S7: BC1.2 DCP-only source start succeeds");
+    env.peer_dp_mv = 600u; env.peer_dm_mv = 0u;
+    fastchg_poll(&fc, env.now_ms);
+    env.now_ms += 1500u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.state == DPDM_STATE_SRC_BC12_DCP && fc.dpdm.active_proto == FASTCHG_PROTO_BC12_DCP,
+          "S7: DCP-only port never escalates to QC after >1.25s hold");
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, false) == FASTCHG_ERR_NO_SUPPORT,
+          "S7: DCP-only port rejects QC 3.0 pulses");
+
+    /* 7b. dpdm_sink_start_bc12 & dpdm_source_start blocked when USB Hub owns CH442E */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    CHECK(fastchg_switch_mux_to_hub(&fc) == FASTCHG_OK, "S7: Switch mux to USB Hub");
+    CHECK(dpdm_sink_start_bc12(&fc.dpdm) == FASTCHG_ERR_INTERLOCK,
+          "S7: BC1.2 sink detect blocked while USB Hub holds CH442E");
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_BC12_DCP) == FASTCHG_ERR_INTERLOCK,
+          "S7: DPDM source start blocked while USB Hub holds CH442E");
+
+    /* 7c. Xiaomi UVDM auth bypass rejected (forged VERIFY in IDLE/DISCOVER state) */
+    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
+    {
+        fastchg_vendor_keys_t keys;
+        uint32_t forged_verify[2];
+        memset(&keys, 0, sizeof(keys));
+        keys.xiaomi_key_loaded = true;
+        fastchg_set_vendor_keys(&fc, &keys);
+        CHECK(fastchg_vendor_acquire(&fc, FASTCHG_ARENA_XIAOMI) == FASTCHG_OK,
+              "S7: Acquire Xiaomi arena");
+        forged_verify[0] = ((uint32_t)PD_SVID_XIAOMI << 16) | 0x03u;
+        forged_verify[1] = 1u;
+        vendor_xiaomi_on_uvdm_rx(&fc.vendor_arena.xiaomi, PD_SVID_XIAOMI, forged_verify, 2u);
+        CHECK(!fc.vendor_arena.xiaomi.authenticated && fc.vendor_arena.xiaomi.state == XIAOMI_STATE_IDLE,
+              "S7: Forged Xiaomi VERIFY in IDLE state rejected (no auth bypass)");
+    }
+
+    /* 7d. PR_Swap updates Type-C state (ATTACHED_SRC <-> ATTACHED_SNK) without false detach */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    env.cc1_state = 3u;
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
+    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && fc.pe.typec.state == TYPEC_STATE_ATTACHED_SRC,
+          "S7: PR_Swap Sink->Source updates Type-C state to ATTACHED_SRC");
+    env.cc1_state = 1u; env.vbus_mv = 5000u;
+    env.now_ms += 50u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.pe.typec.attached && fc.pe.typec.state == TYPEC_STATE_ATTACHED_SRC,
+          "S7: Source stays attached across pd_typec_tick after PR_Swap");
+
+    /* 7e. FASTCHG_ISR_EV_PD_HARD_RESET clears PE contract & PD_ACTIVE lock */
+    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
+    fc.pe.flags |= (PE_FLAG_CONTRACT | PE_FLAG_EPR);
+    fastchg_interlock_set(&fc.interlock, FASTCHG_LOCK_PD_ACTIVE);
+    CHECK(fastchg_isr_push(&fc, FASTCHG_ISR_EV_PD_HARD_RESET, 0u, 0u, env.now_ms),
+          "S7: Push ISR Hard Reset event");
+    fastchg_poll(&fc, env.now_ms);
+    CHECK((fc.pe.flags & (PE_FLAG_CONTRACT | PE_FLAG_EPR)) == 0u &&
+          !fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_PD_ACTIVE),
+          "S7: ISR Hard Reset clears PE contract/EPR and PD_ACTIVE lock");
+
+    /* 7f. AFC rejected when sink_max_mv < 9000mV; Battery RDO rejected on non-Battery PDO */
+    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
+    {
+        fastchg_limits_t lim;
+        fastchg_limits_default(&lim);
+        lim.sink_max_mv = 5000u;
+        (void)fastchg_set_limits(&fc, &lim);
+        CHECK(dpdm_sink_afc_request(&fc.dpdm, 9000u) == FASTCHG_ERR_INVALID_ARG,
+              "S7: AFC 9V rejected when sink_max_mv < 9000mV");
+        fc.pe.peer_pdo_count = 1u;
+        pd_decode_pdo(1u, pd_pdo_fixed(5000u, 3000u, 0u), &fc.pe.peer_pdos[0]);
+        CHECK(fastchg_api_pd_request_battery_mw(&fc, 1u, 15000u, 15000u) == FASTCHG_ERR_INVALID_ARG,
+              "S7: Battery RDO rejected when target PDO is Fixed");
+    }
 }
 
 int main(void) {
@@ -219,6 +308,7 @@ int main(void) {
     scenario_ch442e_usb_mux_interlock();
     scenario_isr_awd_fault_and_recovery();
     scenario_boundaries_and_tick_wraparound();
+    scenario_audit_hardening_regressions();
 
     printf("==============================================\n");
     printf("libfastchg-g0 Scenario & Boundary Suite: %d PASSED, %d FAILED\n", g_pass, g_fail);

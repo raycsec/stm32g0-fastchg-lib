@@ -30,13 +30,14 @@ fastchg_err_t vendor_vivo_handshake(vendor_vivo_ctx_t *ctx, uint32_t now_ms) {
     if (!ctx->keys->vivo_key_loaded) { return FASTCHG_ERR_KEY_NOT_SET; }
     if (ctx->hw->set_mode) { (void)ctx->hw->set_mode(ctx->hw->ctx, FASTCHG_DPDM_MODE_PULSE_1WIRE); }
 
+    ctx->authenticated = false;
     ctx->state = VIVO_STATE_IDENTIFY;
     tx[0] = VIVO_CMD_IDENTIFY;
     tx[1] = fastchg_crc8_custom(0x29u, 0x00u, tx, 1u);
     err = ctx->hw->onewire_xfer(ctx->hw->ctx, tx, 2u, rx, (uint16_t)sizeof(rx), &rlen, VIVO_UI_US);
     if (err != FASTCHG_OK || rlen < 4u) { ctx->state = VIVO_STATE_ERROR; return (err != FASTCHG_OK) ? err : FASTCHG_ERR_TIMEOUT; }
     ctx->adapter_ver = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
-    ctx->max_mv = (uint16_t)((uint16_t)rx[2] * 1000u);
+    ctx->max_mv = ((uint32_t)rx[2] * 1000u > 22000u) ? 22000u : (uint16_t)((uint32_t)rx[2] * 1000u);
     ctx->max_ma = (uint16_t)((uint16_t)rx[3] * 100u);
 
     ctx->state = VIVO_STATE_AUTH;
@@ -47,14 +48,21 @@ fastchg_err_t vendor_vivo_handshake(vendor_vivo_ctx_t *ctx, uint32_t now_ms) {
     err = ctx->keys->vivo_sign_cb
               ? ctx->keys->vivo_sign_cb(ctx->keys->vivo_key, rx, 4u, sig, 4u, ctx->keys->crypto_user_ctx)
               : fastchg_vendor_default_mac(ctx->keys->vivo_key, rx, 4u, sig, 4u);
-    if (err != FASTCHG_OK) { ctx->state = VIVO_STATE_ERROR; return err; }
+    if (err != FASTCHG_OK) {
+        volatile uint8_t *vp = sig; uint8_t k;
+        for (k = 0; k < 4u; ++k) { vp[k] = 0u; }
+        vp = rx; for (k = 0; k < sizeof(rx); ++k) { vp[k] = 0u; }
+        ctx->state = VIVO_STATE_ERROR; return err;
+    }
     tx[0] = VIVO_CMD_VERIFY;
     memcpy(&tx[1], sig, 4u);
     tx[5] = fastchg_crc8_custom(0x29u, 0x00u, tx, 5u);
     err = ctx->hw->onewire_xfer(ctx->hw->ctx, tx, 6u, rx, (uint16_t)sizeof(rx), &rlen, VIVO_UI_US);
+    { volatile uint8_t *vp = sig; uint8_t k; for (k = 0; k < 4u; ++k) { vp[k] = 0u; } vp = tx; for (k = 0; k < sizeof(tx); ++k) { vp[k] = 0u; } }
     if (err != FASTCHG_OK || rlen < 1u || rx[0] != 0x01u) { ctx->state = VIVO_STATE_ERROR; return FASTCHG_ERR_AUTH_FAIL; }
 
     ctx->authenticated = true;
+    ctx->wdt_fail_cnt = 0u;
     ctx->state = VIVO_STATE_READY;
     ctx->hb_ts_ms = now_ms;
     return FASTCHG_OK;
@@ -67,8 +75,11 @@ fastchg_err_t vendor_vivo_set_vi(vendor_vivo_ctx_t *ctx, uint32_t mv, uint32_t m
     if (!ctx || !ctx->hw || !ctx->hw->onewire_xfer || !ctx->keys) { return FASTCHG_ERR_INVALID_ARG; }
     if (!ctx->keys->vivo_key_loaded) { return FASTCHG_ERR_KEY_NOT_SET; }
     if (!ctx->authenticated || ctx->state != VIVO_STATE_READY) { return FASTCHG_ERR_NOT_READY; }
+    if (mv == 0u || ma == 0u) { return FASTCHG_ERR_INVALID_ARG; }
     if (ctx->max_mv > 0u && mv > ctx->max_mv) { mv = ctx->max_mv; }
     if (ctx->max_ma > 0u && ma > ctx->max_ma) { ma = ctx->max_ma; }
+    if (mv > 25500u) { mv = 25500u; }
+    if (ma > 12750u) { ma = 12750u; }
     tx[0] = VIVO_CMD_SET_VI;
     tx[1] = (uint8_t)((mv / 20u) >> 8);
     tx[2] = (uint8_t)((mv / 20u) & 0xFFu);
@@ -89,7 +100,11 @@ void vendor_vivo_tick(vendor_vivo_ctx_t *ctx, uint32_t now_ms) {
         ctx->hb_ts_ms = now_ms;
         tx[0] = VIVO_CMD_KEEPALIVE;
         tx[1] = fastchg_crc8_custom(0x29u, 0x00u, tx, 1u);
-        (void)ctx->hw->onewire_xfer(ctx->hw->ctx, tx, 2u, rx, (uint16_t)sizeof(rx), &rlen, VIVO_UI_US);
+        if (ctx->hw->onewire_xfer(ctx->hw->ctx, tx, 2u, rx, (uint16_t)sizeof(rx), &rlen, VIVO_UI_US) != FASTCHG_OK || rlen < 1u || rx[0] != 0x01u) {
+            if (++ctx->wdt_fail_cnt >= 3u) { ctx->authenticated = false; ctx->state = VIVO_STATE_ERROR; }
+        } else {
+            ctx->wdt_fail_cnt = 0u;
+        }
     }
 }
 

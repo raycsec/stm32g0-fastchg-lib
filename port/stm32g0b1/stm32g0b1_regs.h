@@ -65,6 +65,8 @@ typedef struct {
     volatile uint32_t DOR1;
     volatile uint32_t DOR2;
     volatile uint32_t SR;
+    volatile uint32_t CCR;
+    volatile uint32_t MCR;
 } g0b1_dac_t;
 
 typedef struct {
@@ -87,6 +89,8 @@ typedef struct {
     volatile uint32_t AWD3TR;
     volatile uint32_t RESERVED1[4];
     volatile uint32_t DR;
+    volatile uint32_t RESERVED2[23];
+    volatile uint32_t AWD2CR;
 } g0b1_adc_t;
 
 typedef struct {
@@ -123,6 +127,8 @@ typedef struct {
     volatile uint32_t CCR3;
     volatile uint32_t CCR4;
     volatile uint32_t BDTR;
+    volatile uint32_t RESERVED0[6];
+    volatile uint32_t AF1;
 } g0b1_tim_t;
 
 typedef struct {
@@ -185,21 +191,23 @@ typedef struct {
 #define G0B1_UCPD_CR_PHYRXEN        (1u << 5)
 #define G0B1_UCPD_CR_PHYCCSEL       (1u << 6)
 #define G0B1_UCPD_CR_ANAMODE        (1u << 9)
-#define G0B1_UCPD_CR_FRSRXEN        (1u << 17)
-#define G0B1_UCPD_CR_FRSTX          (1u << 18)
+#define G0B1_UCPD_CR_FRSRXEN        (1u << 16)
+#define G0B1_UCPD_CR_FRSTX          (1u << 17)
+#define G0B1_UCPD_SR_TXMSGDISC      (1u << 1)
 #define G0B1_UCPD_SR_TXMSGSENT      (1u << 2)
 #define G0B1_UCPD_SR_TXMSGABT       (1u << 3)
 #define G0B1_UCPD_SR_TXUND          (1u << 6)
 #define G0B1_UCPD_SR_RXHRSTDET      (1u << 10)
+#define G0B1_UCPD_SR_RXOVR          (1u << 11)
 #define G0B1_UCPD_SR_RXMSGEND       (1u << 12)
 #define G0B1_UCPD_SR_RXERR          (1u << 13)
 #define G0B1_UCPD_SR_FRSEVT         (1u << 20)
 
-/* UCPD Ordered Sets */
-#define G0B1_UCPD_ORDSET_SOP        0x000C6318u
-#define G0B1_UCPD_ORDSET_SOP1       0x00063198u
-#define G0B1_UCPD_ORDSET_SOP2       0x00066318u
-#define G0B1_UCPD_ORDSET_CABLE_RST  0x00036318u
+/* UCPD Ordered Sets (RM0444 §36.7.8: 4b5b Sync1=0x18, Sync2=0x11, Sync3=0x06, RST1=0x07) */
+#define G0B1_UCPD_ORDSET_SOP        0x0008E318u
+#define G0B1_UCPD_ORDSET_SOP1       0x00031B18u
+#define G0B1_UCPD_ORDSET_SOP2       0x000360D8u
+#define G0B1_UCPD_ORDSET_CABLE_RST  0x00031F07u
 
 /* SYSCFG_CFGR1 dead-battery strobe */
 #define G0B1_SYSCFG_CFGR1_UCPD1_STROBE (1u << 9)

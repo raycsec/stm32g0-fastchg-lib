@@ -239,10 +239,10 @@ static inline void fastchg_limits_default(fastchg_limits_t *lim) {
 static inline void fastchg_clamp_sink_vi(const fastchg_limits_t *lim, uint32_t *mv, uint32_t *ma) {
     if (!lim || !mv || !ma) { return; }
     if (*mv < lim->sink_min_mv) { *mv = lim->sink_min_mv; }
-    if (*mv > lim->sink_max_mv) { *mv = lim->sink_max_mv; }
-    if (*ma > lim->sink_max_ma) { *ma = lim->sink_max_ma; }
-    if (lim->sink_max_mw > 0u && *mv > 0u && ((*mv) * (*ma)) / 1000u > lim->sink_max_mw) {
-        *ma = (lim->sink_max_mw * 1000u) / (*mv);
+    if (lim->sink_max_mv > 0u && *mv > lim->sink_max_mv) { *mv = lim->sink_max_mv; }
+    if (lim->sink_max_ma > 0u && *ma > lim->sink_max_ma) { *ma = lim->sink_max_ma; }
+    if (lim->sink_max_mw > 0u && *mv > 0u && (((uint64_t)(*mv) * (uint64_t)(*ma)) / 1000u) > lim->sink_max_mw) {
+        *ma = (uint32_t)(((uint64_t)lim->sink_max_mw * 1000u) / (*mv));
     }
 }
 
@@ -271,7 +271,7 @@ typedef struct {
 
 typedef struct {
     fastchg_isr_event_t buf[FASTCHG_ISR_QUEUE_SIZE];
-    uint16_t overflow_cnt;
+    volatile uint16_t overflow_cnt;
     volatile uint8_t head;
     volatile uint8_t tail;
 } fastchg_spsc_queue_t;

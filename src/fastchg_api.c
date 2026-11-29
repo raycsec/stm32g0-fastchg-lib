@@ -1,7 +1,7 @@
 #include <string.h>
 #include "fastchg/api.h"
 
-#if FASTCHG_ENABLE_WIRE_OBSERVER || FASTCHG_ENABLE_PLUGIN_API || FASTCHG_ENABLE_XIAOMI || FASTCHG_ENABLE_VOOC || FASTCHG_ENABLE_VIVO || FASTCHG_ENABLE_SCP
+#if FASTCHG_ENABLE_PD || FASTCHG_ENABLE_WIRE_OBSERVER || FASTCHG_ENABLE_PLUGIN_API || FASTCHG_ENABLE_XIAOMI || FASTCHG_ENABLE_VOOC || FASTCHG_ENABLE_VIVO || FASTCHG_ENABLE_SCP
 static uint32_t api_now_ms(const fastchg_ctx_t *ctx) {
     return (ctx && ctx->time_ops && ctx->time_ops->now_ms)
                ? ctx->time_ops->now_ms(ctx->time_ops->ctx) : 0u;
@@ -27,7 +27,7 @@ static void api_emit_wire(fastchg_ctx_t *ctx, uint8_t dir, uint8_t bus, uint8_t 
         wm.timestamp_ms = api_now_ms(ctx);
         wm.dir = dir; wm.bus = bus; wm.proto = proto; wm.sop = sop;
         wm.msg_type = mtype; wm.is_extended = is_ext; wm.header = hdr;
-        wm.len = len; wm.payload = raw;
+        wm.len = raw ? len : 0u; wm.payload = raw;
         ((fastchg_wire_observer_fn)ctx->wire_obs_cb)(ctx->wire_obs_ctx, &wm);
     }
 }
@@ -255,6 +255,37 @@ fastchg_err_t fastchg_api_get_peer_profiles(const fastchg_ctx_t *ctx, fastchg_po
         dst->max_mw = ((uint32_t)dst->max_mv * dst->max_ma) / 1000u;
     }
 #endif
+#if FASTCHG_ENABLE_VOOC
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_VOOC && ctx->vendor_arena.vooc.authenticated && cnt < max_count) {
+        fastchg_power_profile_t *dst = &out_list[cnt++];
+        memset(dst, 0, sizeof(*dst));
+        dst->slot_idx = 1u;
+        dst->proto = ctx->vendor_arena.vooc.is_supervooc ? FASTCHG_PROTO_OPPO_SUPERVOOC : FASTCHG_PROTO_OPPO_VOOC;
+        dst->kind = FASTCHG_PROF_VENDOR; dst->flags = FASTCHG_PROF_FLAG_AUTH;
+        dst->min_mv = 4500u; dst->max_mv = ctx->vendor_arena.vooc.max_mv; dst->max_ma = ctx->vendor_arena.vooc.max_ma;
+        dst->max_mw = ((uint32_t)dst->max_mv * dst->max_ma) / 1000u;
+    }
+#endif
+#if FASTCHG_ENABLE_VIVO
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_VIVO && ctx->vendor_arena.vivo.authenticated && cnt < max_count) {
+        fastchg_power_profile_t *dst = &out_list[cnt++];
+        memset(dst, 0, sizeof(*dst));
+        dst->slot_idx = 1u; dst->proto = FASTCHG_PROTO_VIVO_FC;
+        dst->kind = FASTCHG_PROF_VENDOR; dst->flags = FASTCHG_PROF_FLAG_AUTH;
+        dst->min_mv = 5000u; dst->max_mv = ctx->vendor_arena.vivo.max_mv; dst->max_ma = ctx->vendor_arena.vivo.max_ma;
+        dst->max_mw = ((uint32_t)dst->max_mv * dst->max_ma) / 1000u;
+    }
+#endif
+#if FASTCHG_ENABLE_SCP
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_SCP && ctx->vendor_arena.scp.authenticated && cnt < max_count) {
+        fastchg_power_profile_t *dst = &out_list[cnt++];
+        memset(dst, 0, sizeof(*dst));
+        dst->slot_idx = 1u; dst->proto = FASTCHG_PROTO_HUAWEI_SCP;
+        dst->kind = FASTCHG_PROF_VENDOR; dst->flags = FASTCHG_PROF_FLAG_AUTH;
+        dst->min_mv = 3400u; dst->max_mv = ctx->vendor_arena.scp.max_mv; dst->max_ma = ctx->vendor_arena.scp.max_ma;
+        dst->max_mw = ((uint32_t)dst->max_mv * dst->max_ma) / 1000u;
+    }
+#endif
     (void)i;
     *out_count = cnt;
     return FASTCHG_OK;
@@ -284,15 +315,32 @@ fastchg_err_t fastchg_api_request_profile(fastchg_ctx_t *ctx, const fastchg_powe
     if (target_mv == 0u) { target_mv = prof->max_mv; }
     if (target_ma == 0u) { target_ma = prof->max_ma; }
     switch ((fastchg_profile_kind_t)prof->kind) {
-#if FASTCHG_ENABLE_PD
         case FASTCHG_PROF_FIXED:
+#if FASTCHG_ENABLE_QC
+            if (prof->proto == FASTCHG_PROTO_QC2_0) { return dpdm_sink_qc2_set_mv(&ctx->dpdm, target_mv); }
+#endif
+#if FASTCHG_ENABLE_AFC_FCP
+            if (prof->proto == FASTCHG_PROTO_AFC) { return dpdm_sink_afc_request(&ctx->dpdm, target_mv); }
+            if (prof->proto == FASTCHG_PROTO_FCP) { return dpdm_sink_fcp_request(&ctx->dpdm, target_mv); }
+#endif
+#if FASTCHG_ENABLE_MTK_PE
+            if (prof->proto == FASTCHG_PROTO_MTK_PE_1_1) { return dpdm_sink_mtk_pe_request(&ctx->dpdm, target_mv, false); }
+            if (prof->proto == FASTCHG_PROTO_MTK_PE_2_0) { return dpdm_sink_mtk_pe_request(&ctx->dpdm, target_mv, true); }
+#endif
+#if FASTCHG_ENABLE_PD
+            if (prof->proto >= FASTCHG_PROTO_PD_2_0 && prof->proto <= FASTCHG_PROTO_SAMSUNG_SFC2) {
+                return pd_pe_request_power(&ctx->pe, target_mv, target_ma);
+            }
+#endif
+            return FASTCHG_ERR_NO_SUPPORT;
+#if FASTCHG_ENABLE_PD
         case FASTCHG_PROF_PPS:
         case FASTCHG_PROF_SPR_AVS:
         case FASTCHG_PROF_EPR_AVS:
         case FASTCHG_PROF_VARIABLE:
             return pd_pe_request_power(&ctx->pe, target_mv, target_ma);
         case FASTCHG_PROF_BATTERY:
-            return fastchg_api_pd_request_battery_mw(ctx, prof->slot_idx, (target_mv * target_ma) / 1000u, prof->max_mw);
+            return fastchg_api_pd_request_battery_mw(ctx, prof->slot_idx, (uint32_t)(((uint64_t)target_mv * (uint64_t)target_ma) / 1000u), prof->max_mw);
 #endif
 #if FASTCHG_ENABLE_UFCS
         case FASTCHG_PROF_UFCS:
@@ -313,61 +361,93 @@ fastchg_err_t fastchg_api_request_profile(fastchg_ctx_t *ctx, const fastchg_powe
 fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_broadcast_cfg_t *cfg) {
     fastchg_err_t err = FASTCHG_OK;
     if (!ctx || !cfg) { return FASTCHG_ERR_INVALID_ARG; }
-
-#if FASTCHG_ENABLE_PD && FASTCHG_ENABLE_PD_SOURCE
-    if (cfg->fixed_count > 0u) {
-        uint32_t pdos[7];
-        uint8_t n = (cfg->fixed_count > 7u) ? 7u : cfg->fixed_count;
-        uint8_t i;
-        uint32_t max_ma = ctx->limits.source_max_ma;
-        for (i = 0; i < n; ++i) {
-            uint32_t mv = cfg->fixed_mv[i], ma = cfg->fixed_ma[i];
-            if (mv > ctx->limits.source_max_mv) { mv = ctx->limits.source_max_mv; }
-            if (ma > max_ma) { ma = max_ma; }
-            pdos[i] = pd_pdo_fixed(mv, ma, (i == 0u) ? ((1u << 29) | (1u << 26)) : 0u);
-        }
-#if FASTCHG_ENABLE_PD_PPS
-        if (cfg->enable_pps && n < 7u) {
-            uint32_t pps_ma = (max_ma > 5000u) ? 5000u : max_ma;
-            pdos[n++] = pd_pdo_spr_pps(3300u, 21000u, pps_ma, false);
-        }
-#endif
-#if FASTCHG_ENABLE_PD_AVS
-        if (cfg->enable_spr_avs && n < 7u) {
-            uint32_t avs_ma = (max_ma > 5000u) ? 5000u : max_ma;
-            pdos[n++] = pd_pdo_spr_avs(3000u, avs_ma);
-        }
-#endif
-        err = pd_pe_source_set_pdos(&ctx->pe, pdos, n);
-        if (err == FASTCHG_OK) { ctx->pe.src_re_adv_count++; }
-#if FASTCHG_ENABLE_PD_EPR
-        if (err == FASTCHG_OK && cfg->enable_epr && cfg->budget_mw >= 100000u) {
-            err = pd_pe_source_broadcast_epr_caps(&ctx->pe, cfg->budget_mw);
-        }
-#endif
-    } else if (cfg->enable_epr && cfg->budget_mw >= 100000u) {
-#if FASTCHG_ENABLE_PD_EPR
-        err = pd_pe_source_broadcast_epr_caps(&ctx->pe, cfg->budget_mw);
-#endif
-    } else if (cfg->budget_mw >= 5000u) {
-        err = pd_pe_source_update_power_budget(&ctx->pe, cfg->budget_mw, cfg->enable_pps, cfg->enable_spr_avs);
-    }
-#endif
+    if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) { return FASTCHG_ERR_INTERLOCK; }
 
 #if FASTCHG_ENABLE_DPDM
     if (cfg->dpdm_adv != FASTCHG_PROTO_NONE) {
-        (void)dpdm_source_start(&ctx->dpdm, cfg->dpdm_adv);
-        api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, (uint8_t)cfg->dpdm_adv, 0u, 0x01u, false, 0u, NULL, 0u);
+        if (dpdm_source_start(&ctx->dpdm, cfg->dpdm_adv) == FASTCHG_OK) {
+            api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, (uint8_t)cfg->dpdm_adv, 0u, 0x01u, false, 0u, NULL, 0u);
+        }
     }
 #if FASTCHG_ENABLE_UFCS
     if (cfg->enable_ufcs_src && ctx->dpdm.state == DPDM_STATE_SRC_UFCS_ACTIVE) {
         uint32_t mv = (cfg->budget_mw >= 36000u) ? 11000u : 9000u;
         uint32_t ma = (uint32_t)(((uint64_t)cfg->budget_mw * 1000u) / mv);
-        (void)dpdm_source_ufcs_push_power_change(&ctx->dpdm, mv, ma);
-        api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, FASTCHG_PROTO_UFCS_2_0, 0u, UFCS_DATA_POWER_CHANGE, false, 0u, NULL, 6u);
+        uint8_t pwr_pl[4];
+        pwr_pl[0] = (uint8_t)((mv / 10u) >> 8); pwr_pl[1] = (uint8_t)((mv / 10u) & 0xFFu);
+        pwr_pl[2] = (uint8_t)((ma / 10u) >> 8); pwr_pl[3] = (uint8_t)((ma / 10u) & 0xFFu);
+        if (dpdm_source_ufcs_push_power_change(&ctx->dpdm, mv, ma) == FASTCHG_OK) {
+            api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, FASTCHG_PROTO_UFCS_2_0, 0u, UFCS_DATA_POWER_CHANGE, false, 0u, pwr_pl, 4u);
+        }
     }
 #endif
 #endif
+#if FASTCHG_ENABLE_PD && FASTCHG_ENABLE_PD_SOURCE
+    if (cfg->fixed_count > 0u) {
+        uint32_t pdos[7];
+        uint8_t n = (cfg->fixed_count > 7u) ? 7u : cfg->fixed_count;
+        uint8_t i;
+        uint32_t max_ma = (ctx->limits.source_max_ma > 0u) ? ctx->limits.source_max_ma : 5000u;
+#if FASTCHG_ENABLE_PD_EPR
+        uint32_t epr_bit = (cfg->enable_epr && cfg->budget_mw >= 100000u) ? (1u << 23) : 0u;
+#else
+        uint32_t epr_bit = 0u;
+#endif
+        for (i = 0; i < n; ++i) {
+            uint32_t mv = cfg->fixed_mv[i], ma = cfg->fixed_ma[i];
+            if (ctx->limits.source_max_mv > 0u && mv > ctx->limits.source_max_mv) { mv = ctx->limits.source_max_mv; }
+            if (ma > max_ma) { ma = max_ma; }
+            if (ctx->limits.source_max_mw > 0u && mv > 0u && (((uint64_t)mv * (uint64_t)ma) / 1000u) > ctx->limits.source_max_mw) { ma = (uint32_t)(((uint64_t)ctx->limits.source_max_mw * 1000u) / mv); }
+            pdos[i] = pd_pdo_fixed(mv, ma, (i == 0u) ? (epr_bit | (1u << 29) | (1u << 26)) : 0u);
+        }
+#if FASTCHG_ENABLE_PD_PPS
+        if (cfg->enable_pps && n < 7u) {
+            uint32_t pps_ma = (max_ma > 5000u) ? 5000u : max_ma;
+            uint32_t pps_mv = (ctx->limits.source_max_mv > 0u && ctx->limits.source_max_mv < 21000u)
+                                  ? ctx->limits.source_max_mv : 21000u;
+            pdos[n++] = pd_pdo_spr_pps(3300u, pps_mv, pps_ma, false);
+        }
+#endif
+#if FASTCHG_ENABLE_PD_AVS
+        if (cfg->enable_spr_avs && n < 7u) {
+            uint32_t avs_lo = (max_ma < 3000u) ? max_ma : 3000u;
+            uint32_t avs_hi = (max_ma > 5000u) ? 5000u : max_ma;
+            pdos[n++] = pd_pdo_spr_avs(avs_lo, avs_hi);
+        }
+#endif
+#if FASTCHG_ENABLE_PD_EPR
+        if (cfg->enable_epr && cfg->budget_mw >= 100000u && (ctx->pe.flags & PE_FLAG_EPR) != 0u) {
+            err = pd_pe_source_broadcast_epr_caps(&ctx->pe, cfg->budget_mw);
+            if (err == FASTCHG_ERR_BUSY) {
+                ctx->pe.deferred_epr_budget_mw = cfg->budget_mw;
+                ctx->pe.deferred_tx_flags |= PE_DEFER_EPR_SRC_CAPS;
+                err = FASTCHG_OK;
+            }
+        } else {
+            if (!cfg->enable_epr && (ctx->pe.flags & PE_FLAG_EPR) != 0u) { (void)pd_pe_exit_epr(&ctx->pe); }
+            err = pd_pe_source_set_pdos(&ctx->pe, pdos, n);
+        }
+#else
+        err = pd_pe_source_set_pdos(&ctx->pe, pdos, n);
+#endif
+    } else if (cfg->enable_epr && cfg->budget_mw >= 100000u) {
+#if FASTCHG_ENABLE_PD_EPR
+        if ((ctx->pe.flags & PE_FLAG_EPR) != 0u) {
+            err = pd_pe_source_broadcast_epr_caps(&ctx->pe, cfg->budget_mw);
+        } else {
+            err = pd_pe_source_update_power_budget(&ctx->pe, cfg->budget_mw, cfg->enable_pps, cfg->enable_spr_avs);
+        }
+#else
+        err = pd_pe_source_update_power_budget(&ctx->pe, cfg->budget_mw, cfg->enable_pps, cfg->enable_spr_avs);
+#endif
+    } else if (cfg->budget_mw >= 5000u) {
+#if FASTCHG_ENABLE_PD_EPR
+        if ((ctx->pe.flags & PE_FLAG_EPR) != 0u) { (void)pd_pe_exit_epr(&ctx->pe); }
+#endif
+        err = pd_pe_source_update_power_budget(&ctx->pe, cfg->budget_mw, cfg->enable_pps, cfg->enable_spr_avs);
+    }
+#endif
+
     return err;
 }
 
@@ -375,20 +455,32 @@ fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_bro
 #if FASTCHG_ENABLE_PLUGIN_API
 fastchg_err_t fastchg_api_register_plugin(fastchg_ctx_t *ctx, const fastchg_plugin_t *plugin) {
     if (!ctx || !plugin || !plugin->start || !plugin->set_vi) { return FASTCHG_ERR_INVALID_ARG; }
+    if (ctx->ext_plugin && ctx->ext_plugin_active) {
+        const fastchg_plugin_t *old = (const fastchg_plugin_t *)ctx->ext_plugin;
+        if (old->stop) { old->stop(old->plugin_ctx, ctx); }
+    }
     ctx->ext_plugin = plugin;
+    ctx->ext_plugin_active = false;
     return FASTCHG_OK;
 }
 
 fastchg_err_t fastchg_api_plugin_start(fastchg_ctx_t *ctx) {
     const fastchg_plugin_t *p;
-    if (!ctx || !ctx->ext_plugin) { return FASTCHG_ERR_NOT_READY; }
+    fastchg_err_t err;
+    if (!ctx) { return FASTCHG_ERR_INVALID_ARG; }
+    if (!ctx->initialized || !ctx->ext_plugin) { return FASTCHG_ERR_NOT_READY; }
+    if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) { return FASTCHG_ERR_INTERLOCK; }
     p = (const fastchg_plugin_t *)ctx->ext_plugin;
-    return p->start(p->plugin_ctx, ctx, api_now_ms(ctx));
+    err = p->start(p->plugin_ctx, ctx, api_now_ms(ctx));
+    ctx->ext_plugin_active = (err == FASTCHG_OK);
+    return err;
 }
 
 fastchg_err_t fastchg_api_plugin_set_vi(fastchg_ctx_t *ctx, uint32_t mv, uint32_t ma) {
     const fastchg_plugin_t *p;
-    if (!ctx || !ctx->ext_plugin) { return FASTCHG_ERR_NOT_READY; }
+    if (!ctx) { return FASTCHG_ERR_INVALID_ARG; }
+    if (!ctx->initialized || !ctx->ext_plugin || !ctx->ext_plugin_active) { return FASTCHG_ERR_NOT_READY; }
+    if (fastchg_interlock_has(&ctx->interlock, FASTCHG_LOCK_FAULT_OVP)) { return FASTCHG_ERR_INTERLOCK; }
     fastchg_clamp_sink_vi(&ctx->limits, &mv, &ma);
     p = (const fastchg_plugin_t *)ctx->ext_plugin;
     return p->set_vi(p->plugin_ctx, ctx, mv, ma);
@@ -398,7 +490,8 @@ void fastchg_api_plugin_stop(fastchg_ctx_t *ctx) {
     const fastchg_plugin_t *p;
     if (!ctx || !ctx->ext_plugin) { return; }
     p = (const fastchg_plugin_t *)ctx->ext_plugin;
-    if (p->stop) { p->stop(p->plugin_ctx, ctx); }
+    if (ctx->ext_plugin_active && p->stop) { p->stop(p->plugin_ctx, ctx); }
+    ctx->ext_plugin_active = false;
     ctx->ext_plugin = NULL;
 }
 #else
@@ -427,37 +520,117 @@ fastchg_err_t fastchg_api_switch_mux_to_hub(fastchg_ctx_t *ctx) { return fastchg
 #if FASTCHG_ENABLE_PD
 fastchg_err_t fastchg_api_pd_request(fastchg_ctx_t *ctx, uint32_t mv, uint32_t ma) { return ctx ? pd_pe_request_power(&ctx->pe, mv, ma) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_request_battery_mw(fastchg_ctx_t *ctx, uint8_t pdo_pos, uint32_t op_mw, uint32_t max_mw) {
-    uint32_t rdo;
-    if (!ctx || pdo_pos == 0u || pdo_pos > ctx->pe.peer_pdo_count) { return FASTCHG_ERR_INVALID_ARG; }
+    uint32_t rdo, est_ma;
+    const fastchg_pdo_info_t *p;
+    fastchg_err_t err;
+    if (!ctx || !ctx->initialized || pdo_pos == 0u || pdo_pos > ctx->pe.peer_pdo_count || pdo_pos > FASTCHG_MAX_PDOS) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    if (ctx->pe.prl.prole != FASTCHG_ROLE_SINK) { return FASTCHG_ERR_NOT_READY; }
+    p = &ctx->pe.peer_pdos[pdo_pos - 1u];
+    if (p->kind != FASTCHG_PDO_BATTERY) { return FASTCHG_ERR_INVALID_ARG; }
+    if (ctx->limits.sink_max_mv > 0u && p->max_mv > ctx->limits.sink_max_mv) { return FASTCHG_ERR_INVALID_ARG; }
     if (ctx->limits.sink_max_mw > 0u && op_mw > ctx->limits.sink_max_mw) { op_mw = ctx->limits.sink_max_mw; }
+    if (ctx->limits.sink_max_mw > 0u && max_mw > ctx->limits.sink_max_mw) { max_mw = ctx->limits.sink_max_mw; }
     if (max_mw < op_mw) { max_mw = op_mw; }
+    est_ma = (uint32_t)(((uint64_t)max_mw * 1000u) / (p->min_mv ? p->min_mv : 5000u));
+#if FASTCHG_ENABLE_PD_EMARKER
+    err = fastchg_interlock_check_pd_voltage(&ctx->interlock, p->max_mv, est_ma, &ctx->pe.cable);
+#else
+    err = fastchg_interlock_check_pd_voltage(&ctx->interlock, p->max_mv, est_ma, NULL);
+#endif
+    if (err != FASTCHG_OK) { return err; }
     rdo = pd_rdo_battery(pdo_pos, op_mw, max_mw, (ctx->pe.flags & PE_FLAG_EPR) != 0u);
-    ctx->pe.last_rdo = rdo; ctx->pe.active_pdo_pos = pdo_pos; ctx->pe.state = PE_SNK_SELECT_CAP;
-    return pd_prl_send_data(&ctx->pe.prl, FASTCHG_SOP, PD_DATA_REQUEST, &rdo, 1u);
+#if FASTCHG_ENABLE_PD_EPR
+    if ((ctx->pe.flags & PE_FLAG_EPR) != 0u) {
+        uint32_t objs[2] = { rdo, p->raw };
+        err = pd_prl_send_data(&ctx->pe.prl, FASTCHG_SOP, PD_DATA_EPR_REQUEST, objs, 2u);
+    } else
+#endif
+    {
+        err = pd_prl_send_data(&ctx->pe.prl, FASTCHG_SOP, PD_DATA_REQUEST, &rdo, 1u);
+    }
+    if (err == FASTCHG_OK) {
+        ctx->pe.prev_req_flags = ctx->pe.flags;
+        ctx->pe.prev_pdo_pos = ctx->pe.active_pdo_pos;
+        ctx->pe.prev_req_mv = ctx->pe.req_mv;
+        ctx->pe.prev_req_ma = ctx->pe.req_ma;
+        ctx->pe.prev_rdo = ctx->pe.last_rdo;
+        ctx->pe.prev_rdo_pdo = ctx->pe.last_rdo_pdo;
+        ctx->pe.flags &= (uint8_t)(~(PE_FLAG_PPS | PE_FLAG_AVS));
+        ctx->pe.req_mv = p->min_mv;
+        ctx->pe.req_ma = (est_ma > 65535u) ? 65535u : (uint16_t)est_ma;
+        ctx->pe.last_rdo = rdo; ctx->pe.last_rdo_pdo = p->raw; ctx->pe.active_pdo_pos = pdo_pos;
+        ctx->pe.state = PE_SNK_SELECT_CAP; ctx->pe.state_ts_ms = api_now_ms(ctx);
+    }
+    return err;
 }
-fastchg_err_t fastchg_api_pd_dr_swap(fastchg_ctx_t *ctx) { return ctx ? pd_pe_request_dr_swap(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
-fastchg_err_t fastchg_api_pd_pr_swap(fastchg_ctx_t *ctx) { return ctx ? pd_pe_request_pr_swap(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
-fastchg_err_t fastchg_api_pd_vconn_swap(fastchg_ctx_t *ctx) { return ctx ? pd_pe_request_vconn_swap(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
-fastchg_err_t fastchg_api_pd_frs(fastchg_ctx_t *ctx) { return ctx ? pd_pe_trigger_frs(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
+fastchg_err_t fastchg_api_pd_dr_swap(fastchg_ctx_t *ctx) {
+#if FASTCHG_ENABLE_PD_SWAP
+    return ctx ? pd_pe_request_dr_swap(&ctx->pe) : FASTCHG_ERR_INVALID_ARG;
+#else
+    return ctx ? FASTCHG_ERR_NO_SUPPORT : FASTCHG_ERR_INVALID_ARG;
+#endif
+}
+fastchg_err_t fastchg_api_pd_pr_swap(fastchg_ctx_t *ctx) {
+#if FASTCHG_ENABLE_PD_SWAP && FASTCHG_ENABLE_PD_SINK && FASTCHG_ENABLE_PD_SOURCE
+    return ctx ? pd_pe_request_pr_swap(&ctx->pe) : FASTCHG_ERR_INVALID_ARG;
+#else
+    return ctx ? FASTCHG_ERR_NO_SUPPORT : FASTCHG_ERR_INVALID_ARG;
+#endif
+}
+fastchg_err_t fastchg_api_pd_vconn_swap(fastchg_ctx_t *ctx) {
+#if FASTCHG_ENABLE_PD_SWAP
+    return ctx ? pd_pe_request_vconn_swap(&ctx->pe) : FASTCHG_ERR_INVALID_ARG;
+#else
+    return ctx ? FASTCHG_ERR_NO_SUPPORT : FASTCHG_ERR_INVALID_ARG;
+#endif
+}
+fastchg_err_t fastchg_api_pd_frs(fastchg_ctx_t *ctx) {
+#if FASTCHG_ENABLE_PD_SWAP && FASTCHG_ENABLE_PD_SINK && FASTCHG_ENABLE_PD_SOURCE
+    return ctx ? pd_pe_trigger_frs(&ctx->pe) : FASTCHG_ERR_INVALID_ARG;
+#else
+    return ctx ? FASTCHG_ERR_NO_SUPPORT : FASTCHG_ERR_INVALID_ARG;
+#endif
+}
 fastchg_err_t fastchg_api_pd_soft_reset(fastchg_ctx_t *ctx) { return ctx ? pd_pe_send_soft_reset(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
-fastchg_err_t fastchg_api_pd_hard_reset(fastchg_ctx_t *ctx) { return ctx ? pd_prl_send_hard_reset(&ctx->pe.prl) : FASTCHG_ERR_INVALID_ARG; }
-fastchg_err_t fastchg_api_pd_cable_reset(fastchg_ctx_t *ctx) { return ctx ? pd_prl_send_cable_reset(&ctx->pe.prl) : FASTCHG_ERR_INVALID_ARG; }
+fastchg_err_t fastchg_api_pd_hard_reset(fastchg_ctx_t *ctx) { return ctx ? pd_pe_send_hard_reset(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
+fastchg_err_t fastchg_api_pd_cable_reset(fastchg_ctx_t *ctx) { return ctx ? pd_pe_send_cable_reset(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_data_reset(fastchg_ctx_t *ctx) { return ctx ? pd_pe_send_data_reset(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_gotomin(fastchg_ctx_t *ctx) { return ctx ? pd_pe_send_gotomin(&ctx->pe) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_ping(fastchg_ctx_t *ctx) { return ctx ? pd_prl_send_ctrl(&ctx->pe.prl, FASTCHG_SOP, PD_CTRL_PING) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_enter_usb(fastchg_ctx_t *ctx, uint32_t eudo) { return ctx ? pd_pe_send_enter_usb(&ctx->pe, eudo) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_bist_carrier(fastchg_ctx_t *ctx, bool enable) {
+#if FASTCHG_ENABLE_PD_BIST
     uint32_t bdo = enable ? (5u << 28) : 0u;
+    fastchg_err_t err = FASTCHG_OK;
     if (!ctx) { return FASTCHG_ERR_INVALID_ARG; }
-    if (ctx->pe.prl.ucpd && ctx->pe.prl.ucpd->set_bist_carrier) { (void)ctx->pe.prl.ucpd->set_bist_carrier(ctx->pe.prl.ucpd->ctx, enable); }
-    return enable ? pd_prl_send_data(&ctx->pe.prl, FASTCHG_SOP, PD_DATA_BIST, &bdo, 1u) : FASTCHG_OK;
+    if (enable) {
+        err = pd_prl_send_data(&ctx->pe.prl, FASTCHG_SOP, PD_DATA_BIST, &bdo, 1u);
+        if (err != FASTCHG_OK) { return err; }
+    }
+    if (ctx->pe.prl.ucpd && ctx->pe.prl.ucpd->set_bist_carrier) {
+        (void)ctx->pe.prl.ucpd->set_bist_carrier(ctx->pe.prl.ucpd->ctx, enable);
+    }
+    ctx->pe.bist_active = enable;
+    ctx->pe.bist_ts_ms = api_now_ms(ctx);
+    return FASTCHG_OK;
+#else
+    (void)enable;
+    return ctx ? FASTCHG_ERR_NO_SUPPORT : FASTCHG_ERR_INVALID_ARG;
+#endif
 }
 fastchg_err_t fastchg_api_pd_set_sink_pdos(fastchg_ctx_t *ctx, const uint32_t *pdos, uint8_t count) { return ctx ? pd_pe_sink_set_pdos(&ctx->pe, pdos, count) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_pd_send_svdm(fastchg_ctx_t *ctx, fastchg_sop_t sop, uint16_t svid, uint8_t obj_pos, uint8_t cmd) {
+#if FASTCHG_ENABLE_PD_SVDM
     uint32_t hdr;
     if (!ctx) { return FASTCHG_ERR_INVALID_ARG; }
-    hdr = pd_svdm_hdr(svid, 2u, obj_pos, PD_VDM_CMDTYPE_REQ, cmd);
+    hdr = pd_svdm_hdr(svid, 1u, obj_pos, PD_VDM_CMDTYPE_REQ, cmd);
     return pd_prl_send_data(&ctx->pe.prl, sop, PD_DATA_VDM, &hdr, 1u);
+#else
+    (void)sop; (void)svid; (void)obj_pos; (void)cmd;
+    return ctx ? FASTCHG_ERR_NO_SUPPORT : FASTCHG_ERR_INVALID_ARG;
+#endif
 }
 fastchg_err_t fastchg_api_pd_send_uvdm(fastchg_ctx_t *ctx, fastchg_sop_t sop, const uint32_t *vdos, uint8_t count) {
     return ctx ? pd_prl_send_data(&ctx->pe.prl, sop, PD_DATA_VDM, vdos, count) : FASTCHG_ERR_INVALID_ARG;
@@ -531,7 +704,12 @@ fastchg_err_t fastchg_api_ufcs_start(fastchg_ctx_t *ctx) {
 fastchg_err_t fastchg_api_ufcs_authenticate(fastchg_ctx_t *ctx) { return ctx ? dpdm_sink_ufcs_authenticate(&ctx->dpdm) : FASTCHG_ERR_INVALID_ARG; }
 fastchg_err_t fastchg_api_ufcs_request(fastchg_ctx_t *ctx, uint32_t mv, uint32_t ma) {
     fastchg_err_t err = ctx ? dpdm_sink_ufcs_request(&ctx->dpdm, mv, ma) : FASTCHG_ERR_INVALID_ARG;
-    if (err == FASTCHG_OK) { api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, ctx->dpdm.active_proto, 0u, UFCS_DATA_REQUEST, false, (uint16_t)mv, NULL, 8u); }
+    if (err == FASTCHG_OK) {
+        uint8_t req_pl[4];
+        req_pl[0] = (uint8_t)((mv / 10u) >> 8); req_pl[1] = (uint8_t)((mv / 10u) & 0xFFu);
+        req_pl[2] = (uint8_t)((ma / 10u) >> 8); req_pl[3] = (uint8_t)((ma / 10u) & 0xFFu);
+        api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, ctx->dpdm.active_proto, 0u, UFCS_DATA_REQUEST, false, (uint16_t)mv, req_pl, 4u);
+    }
     return err;
 }
 fastchg_err_t fastchg_api_ufcs_query_info(fastchg_ctx_t *ctx) { return ctx ? dpdm_sink_ufcs_query_info(&ctx->dpdm) : FASTCHG_ERR_INVALID_ARG; }
@@ -568,7 +746,11 @@ fastchg_err_t fastchg_api_vendor_start(fastchg_ctx_t *ctx, fastchg_proto_t vendo
     }
 #endif
 #if FASTCHG_ENABLE_VOOC
-    if (vendor_proto == FASTCHG_PROTO_OPPO_VOOC || vendor_proto == FASTCHG_PROTO_OPPO_SUPERVOOC) {
+    if (vendor_proto == FASTCHG_PROTO_OPPO_VOOC
+#if FASTCHG_ENABLE_VOOC_SUPERVOOC
+        || vendor_proto == FASTCHG_PROTO_OPPO_SUPERVOOC
+#endif
+       ) {
         if ((err = fastchg_vendor_acquire(ctx, FASTCHG_ARENA_VOOC)) != FASTCHG_OK) { return err; }
         err = vendor_vooc_handshake(&ctx->vendor_arena.vooc, now);
         if (err != FASTCHG_OK) { fastchg_vendor_release(ctx); }
@@ -596,6 +778,8 @@ fastchg_err_t fastchg_api_vendor_start(fastchg_ctx_t *ctx, fastchg_proto_t vendo
 }
 
 fastchg_err_t fastchg_api_vendor_set_vi(fastchg_ctx_t *ctx, uint32_t mv, uint32_t ma) {
+    if (!ctx) { return FASTCHG_ERR_INVALID_ARG; }
+    if (ctx->interlock.arena_owner == FASTCHG_ARENA_NONE) { return FASTCHG_ERR_NOT_READY; }
     return fastchg_dynamic_adjust(ctx, mv, ma, 0u, 0u);
 }
 

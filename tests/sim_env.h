@@ -78,6 +78,15 @@ typedef struct {
     uint8_t vdedb_rx_len;
     uint8_t sec_req_count;
     uint8_t fw_req_count;
+
+    /* Per-instance HAL structs for concurrent multi-port simulation */
+    fastchg_ucpd_hal_t hal_ucpd;
+    fastchg_dpdm_hal_t hal_dpdm;
+    fastchg_power_ops_t hal_pwr;
+    fastchg_mux_ops_t hal_mux;
+    fastchg_bms_ops_t hal_bms;
+    fastchg_cfg_ops_t hal_cfg;
+    fastchg_time_ops_t hal_time;
 } sim_env_t;
 
 void sim_env_init(sim_env_t *env, fastchg_ctx_t *fc, pd_typec_port_mode_t mode);

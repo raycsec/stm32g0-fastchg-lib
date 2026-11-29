@@ -42,6 +42,9 @@ fastchg_err_t fastchg_interlock_check_dpdm_enter(fastchg_interlock_t *il,
     if ((il->active_locks & FASTCHG_LOCK_FAULT_OVP) != 0u) {
         return record_violation(il, FASTCHG_LOCK_FAULT_OVP);
     }
+    if ((il->active_locks & FASTCHG_LOCK_SOURCE) != 0u) {
+        return record_violation(il, FASTCHG_LOCK_SOURCE);
+    }
     /* Block D+/D- fast-charge when CH442E is routed to USB 2.0 Hub or SOF active */
     if (mux_ch == FASTCHG_MUX_CH1_USB_HUB || usb_sof ||
         (il->active_locks & FASTCHG_LOCK_USB_HUB) != 0u) {
@@ -89,7 +92,8 @@ fastchg_err_t fastchg_interlock_check_pd_voltage(fastchg_interlock_t *il,
     /* Enforce E-Marker safety interlock for EPR (>20V) */
     if (mv > 20000u) {
         if (!cable || (cable->flags & FASTCHG_CBL_VERIFIED) == 0u ||
-            (cable->flags & FASTCHG_CBL_EPR) == 0u) {
+            (cable->flags & FASTCHG_CBL_EPR) == 0u ||
+            (cable->max_mv > 0u && mv > cable->max_mv)) {
             return record_violation(il, FASTCHG_LOCK_VBUS_RAMP);
         }
     }
@@ -120,7 +124,7 @@ fastchg_err_t fastchg_interlock_check_mtk_pe(fastchg_interlock_t *il) {
     if (!il) {
         return FASTCHG_ERR_INVALID_ARG;
     }
-    if ((il->active_locks & (FASTCHG_LOCK_PD_ACTIVE | FASTCHG_LOCK_DPDM_BUS | FASTCHG_LOCK_FAULT_OVP)) != 0u) {
+    if ((il->active_locks & (FASTCHG_LOCK_PD_ACTIVE | FASTCHG_LOCK_DPDM_BUS | FASTCHG_LOCK_FAULT_OVP | FASTCHG_LOCK_SOURCE | FASTCHG_LOCK_VBUS_RAMP)) != 0u) {
         return record_violation(il, il->active_locks);
     }
     return FASTCHG_OK;
