@@ -1,0 +1,17 @@
+# Normalize line endings for controlled LF-only source text.
+* text=auto eol=lf
+
+# Binary / generated asset types must never be converted.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.a binary
+*.o binary
+*.obj binary
+*.elf binary
+*.bin binary
+*.hex binary

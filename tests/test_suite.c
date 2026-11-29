@@ -412,6 +412,46 @@ static void test_publish_regressions(void) {
     fc.pe.ext.cfg = cfg_orig;
 }
 
+static void test_scanner_scp_mask_regression(void) {
+    static sim_env_t env;
+    static fastchg_ctx_t fc;
+    static const uint8_t synth_key[16] = {
+        0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,0x10,0x32,0x54,0x76,0x98,0xBA,0xDC,0xFE
+    };
+    fastchg_vendor_keys_t keys;
+    fastchg_charger_report_t report;
+    uint32_t i;
+    bool found_scp_bit = false;
+
+    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
+    fastchg_vendor_keys_init_placeholder(&keys);
+    memcpy(keys.huawei_scp_key, synth_key, sizeof(synth_key));
+    keys.huawei_scp_key_loaded = true;
+    fastchg_set_vendor_keys(&fc, &keys);
+    memcpy(env.mock_vendor_key, synth_key, sizeof(synth_key));
+    env.vendor_mode_scp = true;
+    CHECK(fastchg_vendor_acquire(&fc, FASTCHG_ARENA_SCP) == FASTCHG_OK, "SCP owner acquired");
+    CHECK(vendor_scp_handshake(&fc.vendor_arena.scp, env.now_ms) == FASTCHG_OK &&
+          fc.vendor_arena.scp.authenticated, "SCP authenticated for scanner");
+
+    memset(&report, 0, sizeof(report));
+    CHECK(fastchg_scan_charger(&fc, &report) == FASTCHG_OK, "scanner runs with authenticated SCP");
+    CHECK((report.proto_mask & FASTCHG_PROTO_BIT(FASTCHG_PROTO_HUAWEI_SCP)) != 0u,
+          "SCP bit 32 is retained in 64-bit proto_mask");
+    CHECK(report.best_proto != (uint8_t)FASTCHG_PROTO_HUAWEI_SCP ||
+          (report.proto_mask & FASTCHG_PROTO_BIT(FASTCHG_PROTO_HUAWEI_SCP)) != 0u,
+          "SCP result and mask stay consistent");
+    for (i = 0u; i < 64u; ++i) {
+        if ((report.proto_mask & ((uint64_t)1u << i)) != 0u) {
+            CHECK(i <= (uint32_t)FASTCHG_PROTO_HUAWEI_SCP, "no protocol bit above enum range");
+            if (i == (uint32_t)FASTCHG_PROTO_HUAWEI_SCP) { found_scp_bit = true; }
+        }
+    }
+    CHECK(found_scp_bit, "SCP bit present without undefined 32-bit shift");
+    fastchg_vendor_release(&fc);
+    env.vendor_mode_scp = false;
+}
+
 
 static void test_full_feature_parity_and_limits(void) {
     static sim_env_t env;
@@ -771,6 +811,7 @@ int main(void) {
     test_nonblocking_and_antibackfeed();
     test_lowpower_wakeup_and_spsc_isr();
     test_publish_regressions();
+    test_scanner_scp_mask_regression();
 
     printf("==============================================\n");
     printf("libfastchg-g0 Verification Suite: %d PASSED, %d FAILED\n", g_pass, g_fail);

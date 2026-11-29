@@ -4,6 +4,27 @@
 
 #if FASTCHG_USE_HW_CRC
 
+#ifdef FASTCHG_STM32G0B1_SIM_MMIO
+/* The host simulation MMIO block cannot emulate the CRC polynomial engine.
+   Delegate to the always-present software reference so that builds with
+   FASTCHG_USE_HW_CRC=ON still link and produce meaningful test vectors. */
+uint8_t fastchg_crc8_custom(uint8_t poly, uint8_t init, const uint8_t *data, size_t len) {
+    return fastchg_crc8_sw(poly, init, data, len);
+}
+
+uint8_t fastchg_crc8_ufcs(const uint8_t *data, size_t len) {
+    return fastchg_crc8_sw(0x29u, 0x00u, data, len);
+}
+
+uint16_t fastchg_crc16_ccitt(const uint8_t *data, size_t len) {
+    return fastchg_crc16_ccitt_sw(data, len);
+}
+
+uint32_t fastchg_crc32_pd(const uint8_t *data, size_t len) {
+    return fastchg_crc32_pd_sw(data, len);
+}
+
+#else
 static void g0b1_crc_enable_clk(void) {
     G0B1_RCC->AHBENR |= (1u << 12); /* CRCEN */
 }
@@ -60,5 +81,7 @@ uint32_t fastchg_crc32_pd(const uint8_t *data, size_t len) {
     }
     return G0B1_CRC->DR ^ 0xFFFFFFFFu;
 }
+
+#endif /* FASTCHG_STM32G0B1_SIM_MMIO */
 
 #endif

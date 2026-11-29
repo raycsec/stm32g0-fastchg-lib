@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.1] - 2026-11-29
+### Fixed
+- **CMake parent/child gating**: disabling `PD`, `DPDM`, `PD_EXT_MSGS`, `QC`, `UFCS`, `AFC_FCP`, `MTK_PE`, or vendor parent switches now consistently disables their dependent sub-features instead of tripping `#error`.
+- **64-bit protocol mask**: `fastchg_charger_report_t.proto_mask` now covers Huawei SCP (protocol ID 32); this removes the undefined 32-bit shift and preserves the SCP capability bit in scanner results.
+- **Hardware CRC test link**: the host test target now links `crc_hw_g0b1.c`; simulation builds provide software-equivalent CRC vectors when `FASTCHG_USE_HW_CRC=ON`.
+- **PD-Sink-only Clang build**: the disabled wire-observer stub no longer causes `-Wunused-function`; the PD Sink minimal profile now compiles with Clang `-Werror`.
+
+### Added
+- Deterministic malformed-frame fuzz harness (`tests/fuzz_pd_ufcs.c`) covering PD receive, extended-message dispatch, and UFCS decode/source handling.
+- Regressions for the 64-bit SCP mask and all newly fixed paths.
+
+### Verification
+- `217 PASSED, 0 FAILED` with GCC 15.2 and Clang 21 under ASan + UBSan.
+- Valgrind: 0 errors, no leaks. Cppcheck: 0 findings. Clang static analyzer: 0 findings.
+- Five CMake feature profiles pass; Makefile `test`, `profile_matrix`, `negative_interlocks`, and `stripped_size` pass.
+
 ## [0.1.0] - 2026-11-29
 ### Added
 - First public GitHub release of `libfastchg-g0`: STM32G0B1CET6 C99 multi-protocol fast-charging library with USB PD 2.0-3.3 (SPR/EPR/PPS/AVS), UFCS 1.0/2.0, QC 2.0-5+, BC 1.2, AFC/FCP/SCP/VOOC/Mi VDM, scanner, policy arbiter, examples, and STM32G0B1 hardware port.

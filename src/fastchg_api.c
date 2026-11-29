@@ -44,12 +44,9 @@ static void api_pd_wire_tap_bridge(void *user_ctx, bool is_tx, fastchg_sop_t sop
 #endif
 
 #else
-static inline void api_emit_wire(fastchg_ctx_t *ctx, uint8_t dir, uint8_t bus, uint8_t proto,
-                          uint8_t sop, uint8_t mtype, bool is_ext, uint16_t hdr,
-                          const uint8_t *payload, uint16_t len) {
-    (void)ctx; (void)dir; (void)bus; (void)proto; (void)sop; (void)mtype;
-    (void)is_ext; (void)hdr; (void)payload; (void)len;
-}
+/* Compile-time no-op when the wire observer is disabled: avoids an unused
+   function diagnostic in builds without any D+/D- telemetry call sites. */
+#define api_emit_wire(...) ((void)0)
 #endif
 
 void fastchg_api_set_observer(fastchg_ctx_t *ctx, const fastchg_observer_t *obs) {

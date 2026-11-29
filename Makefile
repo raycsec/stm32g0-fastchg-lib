@@ -118,7 +118,7 @@ profile_matrix: | $(BUILD_DIR)
 		| $(CC) $(CFLAGS) $(INCLUDES) -x c - -o $(BUILD_DIR)/prof_c/probe && $(BUILD_DIR)/prof_c/probe
 
 negative_interlocks: | $(BUILD_DIR)
-	@echo "=== Compile-Time Interlock Negative Tests (All 4 MUST fail with #error) ==="
+	@echo "=== Compile-Time Interlock Negative Tests (All 5 MUST fail with #error) ==="
 	@! $(CC) $(CFLAGS) $(INCLUDES) -DFASTCHG_ENABLE_PD=0 -DFASTCHG_ENABLE_XIAOMI=1 -fsyntax-only src/fastchg.c 2>/dev/null
 	@echo "[PASS] PD=0 + XIAOMI=1 rejected at compile time"
 	@! $(CC) $(CFLAGS) $(INCLUDES) -DFASTCHG_ENABLE_PD_EXT_MSGS=0 -DFASTCHG_ENABLE_PD_EPR=1 -fsyntax-only src/fastchg.c 2>/dev/null

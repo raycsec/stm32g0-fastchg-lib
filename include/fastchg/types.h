@@ -205,7 +205,8 @@ typedef struct {
 } fastchg_ufcs_cap_t;
 
 typedef struct {
-    uint32_t proto_mask;
+    /* 33 protocol IDs exist (SCP = 32), so a 32-bit mask cannot represent all. */
+    uint64_t proto_mask;
     uint32_t max_power_mw;
     uint16_t vendor_max_mv;
     uint16_t vendor_max_ma;
@@ -219,7 +220,7 @@ typedef struct {
     fastchg_cable_info_t cable;
 } fastchg_charger_report_t;
 
-#define FASTCHG_PROTO_BIT(p) (1u << (uint32_t)(p))
+#define FASTCHG_PROTO_BIT(p) ((uint64_t)1u << (uint32_t)(p))
 
 static inline void fastchg_limits_default(fastchg_limits_t *lim) {
     if (!lim) { return; }
