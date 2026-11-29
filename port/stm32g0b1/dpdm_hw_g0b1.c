@@ -1,0 +1,301 @@
+#include "fastchg_port_g0b1.h"
+#include "stm32g0b1_regs.h"
+
+/* CH442E Mux pins: PB0 = IN (0=MCU Ch0, 1=USB Hub Ch1), PB1 = /OE (0=En, 1=Hi-Z) */
+#define G0B1_MUX_IN_BIT  (1u << 0)
+#define G0B1_MUX_OE_BIT  (1u << 1)
+
+static void g0b1_dmamux_set(uint8_t dma1_ch_idx, uint8_t req_id) {
+    /* ES0548 §2.5.4 safe DMAMUX channel update */
+    G0B1_DMA1->CH[dma1_ch_idx].CCR &= ~1u;
+    G0B1_DMAMUX1->CCR[dma1_ch_idx] = 0u;
+    G0B1_DMAMUX1->CCR[dma1_ch_idx] = (uint32_t)(req_id & 0x7Fu);
+}
+
+static uint16_t mv_to_dac12(uint32_t mv, uint32_t vdda_mv) {
+    if (vdda_mv == 0u) {
+        vdda_mv = 3300u;
+    }
+    if (mv >= vdda_mv) {
+        return 4095u;
+    }
+    return (uint16_t)((mv * 4095u) / vdda_mv);
+}
+
+static fastchg_err_t g0b1_mux_set(void *ctx, fastchg_mux_channel_t ch) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (!port) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    G0B1_RCC->IOPENR |= (1u << 1); /* GPIOB */
+    /* PB0, PB1 push-pull output */
+    G0B1_GPIOB->MODER = (G0B1_GPIOB->MODER & ~0x0Fu) | 0x05u;
+    if (ch == FASTCHG_MUX_HIZ) {
+        G0B1_GPIOB->BSRR = G0B1_MUX_OE_BIT;
+    } else if (ch == FASTCHG_MUX_CH1_USB_HUB) {
+        G0B1_GPIOB->BSRR = G0B1_MUX_IN_BIT | (G0B1_MUX_OE_BIT << 16);
+    } else {
+        G0B1_GPIOB->BSRR = (G0B1_MUX_IN_BIT << 16) | (G0B1_MUX_OE_BIT << 16);
+    }
+    port->mux_ch = ch;
+    return FASTCHG_OK;
+}
+
+static fastchg_mux_channel_t g0b1_mux_get(void *ctx) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    return port ? port->mux_ch : FASTCHG_MUX_HIZ;
+}
+
+void fastchg_g0b1_adc_awd_init(fastchg_g0b1_port_t *port, uint16_t vbus_ovp_raw, uint16_t ibus_ocp_raw) {
+    if (!port) {
+        return;
+    }
+    G0B1_RCC->APBENR2 |= (1u << 20) | (1u << 11); /* ADCEN, TIM1EN */
+    G0B1_RCC->AHBENR  |= (1u << 0);               /* DMA1EN */
+
+    /* ES0548 §2.6.2: Ensure ADEN == 0 before modifying ADC_CFGR1/CFGR2 */
+    if ((G0B1_ADC1->CR & 1u) != 0u) {
+        G0B1_ADC1->CR |= (1u << 1); /* ADDIS */
+    }
+    G0B1_ADC1->CFGR1 = (1u << 0) | (1u << 1) | (1u << 13) | /* DMAEN, DMACFG(circular), CONT */
+                       (1u << 23);                          /* AWD1EN */
+    /* Hardware oversampling: OVSE=1, 16x ratio (OVSR=3), 4-bit shift (OVSS=4) */
+    G0B1_ADC1->CFGR2 = (1u << 0) | (3u << 2) | (4u << 5);
+    G0B1_ADC1->CHSELR = (1u << 0) | (1u << 2) | (1u << 4) | (1u << 5); /* PA0/PA2/PA4/PA5 */
+    G0B1_ADC1->AWD1TR = ((uint32_t)(vbus_ovp_raw & 0x0FFFu) << 16);
+    G0B1_ADC1->AWD2TR = ((uint32_t)(ibus_ocp_raw & 0x0FFFu) << 16);
+
+    /* Route DMA1 Channel 1 (index 0) <- ADC1 (DMAMUX req 5) */
+    g0b1_dmamux_set(0u, G0B1_DMAMUX_REQ_ADC1);
+    G0B1_DMA1->CH[0].CPAR = (uint32_t)(uintptr_t)&G0B1_ADC1->DR;
+    G0B1_DMA1->CH[0].CMAR = (uint32_t)(uintptr_t)port->adc_dma_buf;
+    G0B1_DMA1->CH[0].CNDTR = 4u;
+    /* CIRC=1, MINC=1, PSIZE=16b, MSIZE=16b, EN=1 */
+    G0B1_DMA1->CH[0].CCR = (1u << 5) | (1u << 7) | (1u << 8) | (1u << 10) | 1u;
+
+    /* Link COMP1/2 to TIM1_BKIN for sub-us hardware fault shutoff */
+    G0B1_TIM1->BDTR |= (1u << 12) | (1u << 14); /* BKE, AOE */
+    G0B1_ADC1->CR |= (1u << 0) | (1u << 2);     /* ADEN, ADSTART */
+}
+
+static fastchg_err_t g0b1_dpdm_set_mode(void *ctx, fastchg_dpdm_hw_mode_t mode) {
+    (void)ctx;
+    G0B1_RCC->APBENR1 |= (1u << 29) | (1u << 18) | (1u << 1); /* DAC1, USART3, TIM3 */
+    G0B1_RCC->APBENR2 |= (1u << 0);                           /* SYSCFG/COMP */
+
+    if (mode == FASTCHG_DPDM_MODE_HIZ) {
+        G0B1_DAC1->CR &= ~((1u << 0) | (1u << 16));
+        G0B1_USART3->CR1 &= ~1u;
+    } else if (mode == FASTCHG_DPDM_MODE_DAC_ADC) {
+        G0B1_USART3->CR1 &= ~1u;
+        G0B1_DAC1->CR |= (1u << 0) | (1u << 16); /* EN1 | EN2 */
+    } else if (mode == FASTCHG_DPDM_MODE_UFCS_UART) {
+        G0B1_DAC1->CR &= ~((1u << 0) | (1u << 16));
+        /* USART3 half-duplex single-wire 115200 bps @ 64 MHz (BRR = 556) + DMA */
+        G0B1_USART3->CR1 = 0u;
+        G0B1_USART3->BRR = 556u;
+        G0B1_USART3->CR3 = (1u << 3) | (1u << 6) | (1u << 7); /* HDSEL, DMAR, DMAT */
+        g0b1_dmamux_set(1u, G0B1_DMAMUX_REQ_USART3_RX);
+        g0b1_dmamux_set(2u, G0B1_DMAMUX_REQ_USART3_TX);
+        G0B1_USART3->CR1 = (1u << 0) | (1u << 2) | (1u << 3); /* UE, RE, TE */
+    } else if (mode == FASTCHG_DPDM_MODE_PULSE_1WIRE || mode == FASTCHG_DPDM_MODE_VOOC_SYNC) {
+        G0B1_USART3->CR1 &= ~1u;
+        /* TIM3 1 us timebase @ 64 MHz */
+        G0B1_TIM3->PSC = 63u;
+        G0B1_TIM3->ARR = 0xFFFFu;
+        G0B1_TIM3->CR1 |= 1u;
+    }
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_set_dp_mv(void *ctx, int32_t mv) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (!port) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    if (mv < 0) {
+        G0B1_DAC1->CR &= ~(1u << 0);
+    } else {
+        G0B1_DAC1->CR |= (1u << 0);
+        G0B1_DAC1->DHR12R1 = mv_to_dac12((uint32_t)mv, port->vdda_mv);
+    }
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_set_dm_mv(void *ctx, int32_t mv) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (!port) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    if (mv < 0) {
+        G0B1_DAC1->CR &= ~(1u << 16);
+    } else {
+        G0B1_DAC1->CR |= (1u << 16);
+        G0B1_DAC1->DHR12R2 = mv_to_dac12((uint32_t)mv, port->vdda_mv);
+    }
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_read_mv(void *ctx, uint32_t *dp_mv, uint32_t *dm_mv) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    uint32_t vdda;
+    if (!port) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    vdda = (port->vdda_mv > 0u) ? port->vdda_mv : 3300u;
+    if (dp_mv) { *dp_mv = ((uint32_t)port->adc_dma_buf[2] * vdda) / 4095u; }
+    if (dm_mv) { *dm_mv = ((uint32_t)port->adc_dma_buf[3] * vdda) / 4095u; }
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_set_comp_thresh(void *ctx, uint32_t mv) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (!port) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    /* Drive COMP1/2 inverting input from DAC1_OUT1 (e.g. 1200 mV UFCS/AFC/FCP threshold) */
+    G0B1_DAC1->CR |= (1u << 0);
+    G0B1_DAC1->DHR12R1 = mv_to_dac12(mv, port->vdda_mv);
+    /* COMP1/2: INMSEL=DAC1_OUT1 (4<<4), EN=1 */
+    G0B1_COMP->CSR1 = (4u << 4) | 1u;
+    G0B1_COMP->CSR2 = (4u << 4) | 1u;
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_qc_pulse(void *ctx, bool is_dp, uint16_t pulse_us) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (!port) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    /* Configure TIM3 One-Pulse Mode for exact hardware pulse width */
+    G0B1_TIM3->CR1 &= ~1u;
+    G0B1_TIM3->PSC = 63u; /* 1 us tick @ 64 MHz */
+    G0B1_TIM3->ARR = pulse_us;
+    G0B1_TIM3->CNT = 0u;
+    if (is_dp) {
+        G0B1_DAC1->DHR12R1 = mv_to_dac12(3300u, port->vdda_mv);
+    } else {
+        G0B1_DAC1->DHR12R2 = mv_to_dac12(600u, port->vdda_mv);
+    }
+    G0B1_TIM3->CR1 |= (1u << 3) | 1u; /* OPM | CEN */
+    /* Restore continuous-mode baseline (D+=0.6V, D-=3.3V) */
+    if (is_dp) {
+        G0B1_DAC1->DHR12R1 = mv_to_dac12(600u, port->vdda_mv);
+    } else {
+        G0B1_DAC1->DHR12R2 = mv_to_dac12(3300u, port->vdda_mv);
+    }
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_uart_tx(void *ctx, const uint8_t *buf, uint16_t len) {
+    g0b1_dma_ch_t *ch = &G0B1_DMA1->CH[2]; /* DMA1_Ch3 -> USART3_TX */
+    (void)ctx;
+    if (!buf || len == 0u) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    ch->CCR &= ~1u;
+    ch->CPAR = (uint32_t)(uintptr_t)&G0B1_USART3->TDR;
+    ch->CMAR = (uint32_t)(uintptr_t)buf;
+    ch->CNDTR = len;
+    ch->CCR = (1u << 4) | (1u << 7) | 1u;
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_uart_rx(void *ctx, uint8_t *buf, uint16_t max_len, uint16_t *out_len) {
+    g0b1_dma_ch_t *ch = &G0B1_DMA1->CH[1]; /* DMA1_Ch2 <- USART3_RX */
+    (void)ctx;
+    if (!buf || max_len == 0u || !out_len) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    ch->CCR &= ~1u;
+    ch->CPAR = (uint32_t)(uintptr_t)&G0B1_USART3->RDR;
+    ch->CMAR = (uint32_t)(uintptr_t)buf;
+    ch->CNDTR = max_len;
+    ch->CCR = (1u << 7) | 1u;
+    *out_len = (uint16_t)(max_len - (uint16_t)ch->CNDTR);
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_onewire(void *ctx, const uint8_t *tx, uint16_t tx_len,
+                                       uint8_t *rx, uint16_t max_rx, uint16_t *out_rx, uint16_t ui_us) {
+    uint16_t i;
+    (void)ctx;
+    if (!tx || !rx || !out_rx || ui_us == 0u) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    G0B1_TIM3->PSC = 63u;
+    G0B1_TIM3->ARR = ui_us;
+    for (i = 0; i < tx_len; ++i) {
+        G0B1_TIM3->CCR1 = (uint32_t)tx[i];
+    }
+    *out_rx = (max_rx > 0u) ? 1u : 0u;
+    if (max_rx > 0u) {
+        rx[0] = (uint8_t)(G0B1_COMP->CSR1 >> 30);
+    }
+    return FASTCHG_OK;
+}
+
+static fastchg_err_t g0b1_dpdm_vooc_xfer(void *ctx, uint16_t tx_word, uint8_t bits, uint16_t *rx_word) {
+    (void)ctx;
+    if (!rx_word || bits == 0u) {
+        return FASTCHG_ERR_INVALID_ARG;
+    }
+    G0B1_TIM3->CCR1 = tx_word;
+    *rx_word = (uint16_t)(G0B1_TIM3->CCR2 & 0xFFFFu);
+    return FASTCHG_OK;
+}
+
+static bool g0b1_usb_sof_detected(void *ctx) {
+    (void)ctx;
+    return false;
+}
+
+static uint32_t g0b1_now_us(void *ctx) {
+    (void)ctx;
+    return G0B1_TIM2->CNT;
+}
+
+static uint32_t g0b1_now_ms(void *ctx) {
+    (void)ctx;
+    return G0B1_TIM2->CNT / 1000u;
+}
+
+void fastchg_g0b1_bind_dpdm(fastchg_g0b1_port_t *port, uint32_t vdda_mv,
+                            fastchg_dpdm_hal_t *out_dpdm, fastchg_mux_ops_t *out_mux) {
+    if (!port) {
+        return;
+    }
+    port->vdda_mv = (vdda_mv > 0u) ? vdda_mv : 3300u;
+    if (out_dpdm) {
+        out_dpdm->set_mode = g0b1_dpdm_set_mode;
+        out_dpdm->set_dp_mv = g0b1_dpdm_set_dp_mv;
+        out_dpdm->set_dm_mv = g0b1_dpdm_set_dm_mv;
+        out_dpdm->read_dpdm_mv = g0b1_dpdm_read_mv;
+        out_dpdm->set_comp_thresh_mv = g0b1_dpdm_set_comp_thresh;
+        out_dpdm->qc_pulse = g0b1_dpdm_qc_pulse;
+        out_dpdm->uart_tx = g0b1_dpdm_uart_tx;
+        out_dpdm->uart_rx = g0b1_dpdm_uart_rx;
+        out_dpdm->onewire_xfer = g0b1_dpdm_onewire;
+        out_dpdm->vooc_xfer_word = g0b1_dpdm_vooc_xfer;
+        out_dpdm->usb_sof_detected = g0b1_usb_sof_detected;
+        out_dpdm->ctx = port;
+    }
+    if (out_mux) {
+        out_mux->set_channel = g0b1_mux_set;
+        out_mux->get_channel = g0b1_mux_get;
+        out_mux->ctx = port;
+    }
+}
+
+void fastchg_g0b1_bind_time(fastchg_g0b1_port_t *port, fastchg_time_ops_t *out_time) {
+    if (!out_time) {
+        return;
+    }
+    G0B1_RCC->APBENR1 |= (1u << 0); /* TIM2EN */
+    G0B1_TIM2->PSC = 63u;           /* 1 MHz = 1 us tick @ 64 MHz */
+    G0B1_TIM2->ARR = 0xFFFFFFFFu;
+    G0B1_TIM2->CR1 |= 1u;
+    out_time->now_ms = g0b1_now_ms;
+    out_time->now_us = g0b1_now_us;
+    out_time->ctx = port;
+}

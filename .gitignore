@@ -1,0 +1,9 @@
+build/
+*.o
+*.a
+*.elf
+*.bin
+*.hex
+*.map
+.DS_Store
+compile_commands.json

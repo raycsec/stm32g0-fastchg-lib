@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake (Strict C99)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DFASTCHG_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+      - name: Stripped Vendor-Off Build Audit
+        run: make clean && make stripped_size
