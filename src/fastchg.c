@@ -197,6 +197,16 @@ fastchg_err_t fastchg_dynamic_adjust(fastchg_ctx_t *ctx, uint32_t target_mv, uin
     return FASTCHG_ERR_NOT_READY;
 }
 
+fastchg_err_t fastchg_source_set_power_budget(fastchg_ctx_t *ctx, uint32_t max_mw, uint8_t active_slots_mask) {
+    if (!ctx || !ctx->initialized) { return FASTCHG_ERR_NOT_READY; }
+#if FASTCHG_ENABLE_PD && FASTCHG_ENABLE_PD_SOURCE
+    return pd_pe_source_set_power_budget(&ctx->pe, max_mw, active_slots_mask);
+#else
+    (void)max_mw; (void)active_slots_mask;
+    return FASTCHG_ERR_NO_SUPPORT;
+#endif
+}
+
 fastchg_err_t fastchg_switch_mux_to_hub(fastchg_ctx_t *ctx) {
     fastchg_err_t err;
     if (!ctx || !ctx->initialized) { return FASTCHG_ERR_NOT_READY; }

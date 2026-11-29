@@ -56,7 +56,7 @@ int main(void) {
     fastchg_dpdm_hal_t dpdm_hal;
     fastchg_mux_ops_t g0_mux_unused;
     fastchg_time_ops_t time_ops;
-    fastchg_power_ops_t pwr = { hub_set_vbus, hub_set_fet, hub_set_vconn, hub_set_bleed, hub_pulse_load, hub_read_telem, &hw };
+    fastchg_power_ops_t pwr = { hub_set_vbus, hub_set_fet, hub_set_vconn, hub_set_bleed, hub_pulse_load, hub_read_telem, NULL, &hw };
     fastchg_bms_ops_t bms = { hub_bat_count, hub_bat_info, hub_vdedb_get, NULL, &hw };
     fastchg_cfg_ops_t cfg = { 0x0483u, 0x5740u, 0x20260001u, 0x15u, 0x10u, 100u, 240u,
                               (uint16_t)(((uint16_t)'C' << 8) | (uint16_t)'N'), "libfastchg-g0-hub", NULL, 0u, NULL, NULL, NULL };

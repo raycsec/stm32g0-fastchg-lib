@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(libfastchg-g0 VERSION 0.1.1 LANGUAGES C)
+project(libfastchg-g0 VERSION 0.1.2 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -62,10 +62,8 @@ option(FASTCHG_USE_HW_CRC              "Use STM32G0B1 hardware CRC peripheral" O
 option(FASTCHG_USE_DMA                 "Use STM32G0B1 DMA1/DMAMUX1 channels" ON)
 option(FASTCHG_BUILD_TESTS             "Build host simulation test suite" ON)
 
-# Parent switches must gate their child features.  config.h still keeps the
-# explicit compile-time #error guards for direct (non-CMake) builds, but a
-# normal `-DFASTCHG_ENABLE_DPDM=OFF` CMake configure must not leave D+/D-
-# children at their default ON values.
+
+# Parent-switch gating: disabling a parent option cleanly disables its children in CMake
 if(NOT FASTCHG_ENABLE_PD)
     set(FASTCHG_ENABLE_PD_SINK OFF)
     set(FASTCHG_ENABLE_PD_SOURCE OFF)
@@ -81,6 +79,7 @@ if(NOT FASTCHG_ENABLE_PD)
     set(FASTCHG_ENABLE_XIAOMI OFF)
 endif()
 if(NOT FASTCHG_ENABLE_PD_EXT_MSGS)
+    set(FASTCHG_ENABLE_PD_EPR OFF)
     set(FASTCHG_ENABLE_PD_EXT_BATTERY OFF)
     set(FASTCHG_ENABLE_PD_EXT_STATUS OFF)
     set(FASTCHG_ENABLE_PD_EXT_CAPS_INFO OFF)
@@ -100,6 +99,9 @@ if(NOT FASTCHG_ENABLE_DPDM)
     set(FASTCHG_ENABLE_VIVO OFF)
     set(FASTCHG_ENABLE_SCP OFF)
 endif()
+if(NOT FASTCHG_ENABLE_BC12_LEGACY)
+    set(FASTCHG_ENABLE_APPLE_SAMSUNG_2A OFF)
+endif()
 if(NOT FASTCHG_ENABLE_QC)
     set(FASTCHG_ENABLE_QC2 OFF)
     set(FASTCHG_ENABLE_QC3 OFF)
@@ -107,6 +109,9 @@ endif()
 if(NOT FASTCHG_ENABLE_UFCS)
     set(FASTCHG_ENABLE_UFCS_AUTH OFF)
     set(FASTCHG_ENABLE_UFCS_INFO OFF)
+    set(FASTCHG_ENABLE_UFCS_SOURCE OFF)
+endif()
+if(NOT FASTCHG_ENABLE_DPDM_SOURCE)
     set(FASTCHG_ENABLE_UFCS_SOURCE OFF)
 endif()
 if(NOT FASTCHG_ENABLE_AFC_FCP)
@@ -251,20 +256,18 @@ if(FASTCHG_BUILD_TESTS)
     target_compile_definitions(fastchg_test_suite PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
     target_compile_options(fastchg_test_suite PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME full_protocol_and_fault_suite COMMAND fastchg_test_suite)
-
-    if(FASTCHG_ENABLE_PD OR FASTCHG_ENABLE_DPDM)
-        add_executable(fastchg_fuzz_pd_ufcs
-            tests/fuzz_pd_ufcs.c
-            port/stm32g0b1/pd_phy_g0b1.c
-            port/stm32g0b1/dpdm_hw_g0b1.c
-            port/stm32g0b1/crc_hw_g0b1.c
-        )
-        target_link_libraries(fastchg_fuzz_pd_ufcs PRIVATE fastchg::core)
-        target_include_directories(fastchg_fuzz_pd_ufcs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/port/stm32g0b1)
-        target_compile_definitions(fastchg_fuzz_pd_ufcs PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
-        target_compile_options(fastchg_fuzz_pd_ufcs PRIVATE -Wall -Wextra -Wpedantic -Werror)
-        add_test(NAME malformed_frame_fuzz COMMAND fastchg_fuzz_pd_ufcs)
-    endif()
+    add_executable(fastchg_fuzz_pd_ufcs
+        tests/sim_env.c
+        tests/fuzz_pd_ufcs.c
+        port/stm32g0b1/pd_phy_g0b1.c
+        port/stm32g0b1/dpdm_hw_g0b1.c
+        port/stm32g0b1/crc_hw_g0b1.c
+    )
+    target_link_libraries(fastchg_fuzz_pd_ufcs PRIVATE fastchg::core)
+    target_include_directories(fastchg_fuzz_pd_ufcs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/port/stm32g0b1 ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(fastchg_fuzz_pd_ufcs PRIVATE FASTCHG_STM32G0B1_SIM_MMIO=1)
+    target_compile_options(fastchg_fuzz_pd_ufcs PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME fuzz_pd_ufcs_suite COMMAND fastchg_fuzz_pd_ufcs)
 endif()
 
 option(FASTCHG_BUILD_EXAMPLES "Build compilable example programs" ON)

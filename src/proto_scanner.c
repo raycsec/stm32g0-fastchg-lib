@@ -32,9 +32,7 @@ static uint8_t proto_rank(fastchg_proto_t p) {
 }
 
 static void scanner_consider(fastchg_charger_report_t *rep, fastchg_proto_t p, uint32_t mw) {
-    if ((uint32_t)p <= (uint32_t)FASTCHG_PROTO_HUAWEI_SCP) {
-        rep->proto_mask |= FASTCHG_PROTO_BIT(p);
-    }
+    rep->proto_mask |= FASTCHG_PROTO_BIT(p);
     if (mw > rep->max_power_mw) { rep->max_power_mw = mw; }
     if (proto_rank(p) > proto_rank((fastchg_proto_t)rep->best_proto)) {
         rep->best_proto = (uint8_t)p;

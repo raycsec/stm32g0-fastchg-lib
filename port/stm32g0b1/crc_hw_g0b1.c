@@ -4,45 +4,36 @@
 
 #if FASTCHG_USE_HW_CRC
 
-#ifdef FASTCHG_STM32G0B1_SIM_MMIO
-/* The host simulation MMIO block cannot emulate the CRC polynomial engine.
-   Delegate to the always-present software reference so that builds with
-   FASTCHG_USE_HW_CRC=ON still link and produce meaningful test vectors. */
-uint8_t fastchg_crc8_custom(uint8_t poly, uint8_t init, const uint8_t *data, size_t len) {
-    return fastchg_crc8_sw(poly, init, data, len);
-}
-
-uint8_t fastchg_crc8_ufcs(const uint8_t *data, size_t len) {
-    return fastchg_crc8_sw(0x29u, 0x00u, data, len);
-}
-
-uint16_t fastchg_crc16_ccitt(const uint8_t *data, size_t len) {
-    return fastchg_crc16_ccitt_sw(data, len);
-}
-
-uint32_t fastchg_crc32_pd(const uint8_t *data, size_t len) {
-    return fastchg_crc32_pd_sw(data, len);
-}
-
-#else
 static void g0b1_crc_enable_clk(void) {
     G0B1_RCC->AHBENR |= (1u << 12); /* CRCEN */
 }
 
 uint8_t fastchg_crc8_custom(uint8_t poly, uint8_t init, const uint8_t *data, size_t len) {
     size_t i;
-    volatile uint8_t *dr8 = (volatile uint8_t *)&G0B1_CRC->DR;
-    if (!data) {
-        return init;
-    }
+    if (!data) { return init; }
     g0b1_crc_enable_clk();
     G0B1_CRC->POL = (uint32_t)poly;
     G0B1_CRC->INIT = (uint32_t)init;
     G0B1_CRC->CR = G0B1_CRC_CR_POLYSIZE_8 | G0B1_CRC_CR_RESET;
-    for (i = 0; i < len; ++i) {
-        *dr8 = data[i];
+#if defined(FASTCHG_STM32G0B1_SIM_MMIO)
+    {
+        uint8_t crc = init, b;
+        for (i = 0; i < len; ++i) {
+            crc ^= data[i];
+            for (b = 0; b < 8u; ++b) {
+                crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ poly) : (uint8_t)(crc << 1);
+            }
+        }
+        G0B1_CRC->DR = crc;
+        return crc;
     }
-    return (uint8_t)(G0B1_CRC->DR & 0xFFu);
+#else
+    {
+        volatile uint8_t *dr8 = (volatile uint8_t *)&G0B1_CRC->DR;
+        for (i = 0; i < len; ++i) { *dr8 = data[i]; }
+        return (uint8_t)(G0B1_CRC->DR & 0xFFu);
+    }
+#endif
 }
 
 uint8_t fastchg_crc8_ufcs(const uint8_t *data, size_t len) {
@@ -51,37 +42,63 @@ uint8_t fastchg_crc8_ufcs(const uint8_t *data, size_t len) {
 
 uint16_t fastchg_crc16_ccitt(const uint8_t *data, size_t len) {
     size_t i;
-    volatile uint8_t *dr8 = (volatile uint8_t *)&G0B1_CRC->DR;
-    if (!data) {
-        return 0xFFFFu;
-    }
+    if (!data) { return 0xFFFFu; }
     g0b1_crc_enable_clk();
     G0B1_CRC->POL = 0x1021u;
     G0B1_CRC->INIT = 0xFFFFu;
     G0B1_CRC->CR = G0B1_CRC_CR_POLYSIZE_16 | G0B1_CRC_CR_RESET;
-    for (i = 0; i < len; ++i) {
-        *dr8 = data[i];
+#if defined(FASTCHG_STM32G0B1_SIM_MMIO)
+    {
+        uint16_t crc = 0xFFFFu;
+        uint8_t b;
+        for (i = 0; i < len; ++i) {
+            crc ^= (uint16_t)((uint16_t)data[i] << 8);
+            for (b = 0; b < 8u; ++b) {
+                crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+            }
+        }
+        G0B1_CRC->DR = crc;
+        return crc;
     }
-    return (uint16_t)(G0B1_CRC->DR & 0xFFFFu);
+#else
+    {
+        volatile uint8_t *dr8 = (volatile uint8_t *)&G0B1_CRC->DR;
+        for (i = 0; i < len; ++i) { *dr8 = data[i]; }
+        return (uint16_t)(G0B1_CRC->DR & 0xFFFFu);
+    }
+#endif
 }
 
 uint32_t fastchg_crc32_pd(const uint8_t *data, size_t len) {
     size_t i;
-    volatile uint8_t *dr8 = (volatile uint8_t *)&G0B1_CRC->DR;
-    if (!data) {
-        return 0u;
-    }
+    if (!data) { return 0u; }
     g0b1_crc_enable_clk();
     G0B1_CRC->POL = 0x04C11DB7u;
     G0B1_CRC->INIT = 0xFFFFFFFFu;
     G0B1_CRC->CR = G0B1_CRC_CR_POLYSIZE_32 | G0B1_CRC_CR_REV_IN_BYTE |
                    G0B1_CRC_CR_REV_OUT | G0B1_CRC_CR_RESET;
-    for (i = 0; i < len; ++i) {
-        *dr8 = data[i];
+#if defined(FASTCHG_STM32G0B1_SIM_MMIO)
+    {
+        uint32_t crc = 0xFFFFFFFFu;
+        uint8_t b;
+        for (i = 0; i < len; ++i) {
+            crc ^= (uint32_t)data[i];
+            for (b = 0; b < 8u; ++b) {
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+            }
+        }
+        G0B1_CRC->DR = crc;
+        return crc ^ 0xFFFFFFFFu;
     }
-    return G0B1_CRC->DR ^ 0xFFFFFFFFu;
+#else
+    {
+        volatile uint8_t *dr8 = (volatile uint8_t *)&G0B1_CRC->DR;
+        for (i = 0; i < len; ++i) { *dr8 = data[i]; }
+        return G0B1_CRC->DR ^ 0xFFFFFFFFu;
+    }
+#endif
 }
 
-#endif /* FASTCHG_STM32G0B1_SIM_MMIO */
-
+#else
+typedef int fastchg_crc_hw_disabled_t;
 #endif

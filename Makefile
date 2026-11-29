@@ -26,9 +26,9 @@ PORT_SRCS := \
 
 BUILD_DIR := build
 
-.PHONY: all test profile_matrix negative_interlocks asan stripped_size clean
+.PHONY: all test profile_matrix negative_interlocks asan stripped_size analyzer clean
 
-all: $(BUILD_DIR)/libfastchg_core.a $(BUILD_DIR)/test_suite $(BUILD_DIR)/pd_sink_minimal $(BUILD_DIR)/dual_slot_hub_full $(BUILD_DIR)/proto_scanner
+all: $(BUILD_DIR)/libfastchg_core.a $(BUILD_DIR)/test_suite $(BUILD_DIR)/fuzz_pd_ufcs $(BUILD_DIR)/pd_sink_minimal $(BUILD_DIR)/dual_slot_hub_full $(BUILD_DIR)/proto_scanner
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)/core $(BUILD_DIR)/port $(BUILD_DIR)/p_pd_only $(BUILD_DIR)/p_dpdm_only $(BUILD_DIR)/p_min_pd
@@ -62,8 +62,13 @@ $(BUILD_DIR)/pd_sink_minimal: src/crc_sw.c src/interlock.c src/pd/pd_prl.c src/p
 		-DFASTCHG_ENABLE_WIRE_OBSERVER=0 -DFASTCHG_ENABLE_PLUGIN_API=0 \
 		src/crc_sw.c src/interlock.c src/pd/pd_prl.c src/pd/pd_typec.c src/pd/pd_ext_msgs.c src/pd/pd_pe.c src/fastchg.c src/fastchg_api.c examples/pd_sink_minimal/main.c -o $@
 
-test: $(BUILD_DIR)/test_suite $(BUILD_DIR)/pd_sink_minimal $(BUILD_DIR)/dual_slot_hub_full $(BUILD_DIR)/proto_scanner
+$(BUILD_DIR)/fuzz_pd_ufcs: $(CORE_SRCS) $(PORT_SRCS) tests/sim_env.c tests/fuzz_pd_ufcs.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DFASTCHG_STM32G0B1_SIM_MMIO=1 $(INCLUDES) \
+		$(CORE_SRCS) $(PORT_SRCS) tests/sim_env.c tests/fuzz_pd_ufcs.c -o $@
+
+test: $(BUILD_DIR)/test_suite $(BUILD_DIR)/fuzz_pd_ufcs $(BUILD_DIR)/pd_sink_minimal $(BUILD_DIR)/dual_slot_hub_full $(BUILD_DIR)/proto_scanner
 	./$(BUILD_DIR)/test_suite
+	./$(BUILD_DIR)/fuzz_pd_ufcs
 	./$(BUILD_DIR)/pd_sink_minimal
 	./$(BUILD_DIR)/dual_slot_hub_full
 	./$(BUILD_DIR)/proto_scanner
@@ -138,20 +143,27 @@ asan: | $(BUILD_DIR)
 		$(CORE_SRCS) $(PORT_SRCS) tests/sim_env.c tests/test_suite.c -o $(BUILD_DIR)/test_suite_asan
 	./$(BUILD_DIR)/test_suite_asan
 
-# CI smoke target: build core with optional vendor/protocol modules stripped.
+
 stripped_size: | $(BUILD_DIR)
 	@echo "=== Stripped Vendor-Off Build Audit ==="
 	@mkdir -p $(BUILD_DIR)/stripped
 	@for f in $(CORE_SRCS); do \
-		$(CC) $(CFLAGS) -DFASTCHG_ENABLE_PD_SOURCE=0 -DFASTCHG_ENABLE_PD_SWAP=0 \
-			-DFASTCHG_ENABLE_PD_AVS=0 -DFASTCHG_ENABLE_PD_EPR=0 -DFASTCHG_ENABLE_PD_BATTERY_PDO=0 \
-			-DFASTCHG_ENABLE_PD_EXT_MSGS=0 -DFASTCHG_ENABLE_PD_EMARKER=0 -DFASTCHG_ENABLE_PD_BIST=0 \
-			-DFASTCHG_ENABLE_PD_SVDM=0 -DFASTCHG_ENABLE_DPDM=0 -DFASTCHG_ENABLE_XIAOMI=0 \
-			-DFASTCHG_ENABLE_VOOC=0 -DFASTCHG_ENABLE_VIVO=0 -DFASTCHG_ENABLE_SCP=0 \
-			-DFASTCHG_ENABLE_SCANNER=0 -DFASTCHG_ENABLE_POLICY=0 -DFASTCHG_ENABLE_WIRE_OBSERVER=0 \
-			-DFASTCHG_ENABLE_PLUGIN_API=0 $(INCLUDES) -c $$f -o $(BUILD_DIR)/stripped/$$(basename $$f .c).o || exit 1; \
+		$(CC) $(CFLAGS) -DFASTCHG_ENABLE_PD_SOURCE=0 -DFASTCHG_ENABLE_PD_SWAP=0 -DFASTCHG_ENABLE_PD_AVS=0 \
+			-DFASTCHG_ENABLE_PD_EPR=0 -DFASTCHG_ENABLE_PD_BATTERY_PDO=0 -DFASTCHG_ENABLE_PD_EXT_MSGS=0 \
+			-DFASTCHG_ENABLE_PD_EMARKER=0 -DFASTCHG_ENABLE_PD_BIST=0 -DFASTCHG_ENABLE_PD_SVDM=0 \
+			-DFASTCHG_ENABLE_DPDM=0 -DFASTCHG_ENABLE_XIAOMI=0 -DFASTCHG_ENABLE_SCANNER=0 \
+			-DFASTCHG_ENABLE_POLICY=0 -DFASTCHG_ENABLE_WIRE_OBSERVER=0 -DFASTCHG_ENABLE_PLUGIN_API=0 \
+			$(INCLUDES) -c $$f -o $(BUILD_DIR)/stripped/$$(basename $$f .c).o || exit 1; \
 	done
 	@size -t $(BUILD_DIR)/stripped/*.o | tail -n 1
+
+analyzer: | $(BUILD_DIR)
+	@echo "=== GCC -fanalyzer Static Analysis ==="
+	@mkdir -p $(BUILD_DIR)/analyzer
+	@for f in $(CORE_SRCS) $(PORT_SRCS); do \
+		$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -O0 -fanalyzer -DFASTCHG_STM32G0B1_SIM_MMIO=1 $(INCLUDES) -c $$f -o $(BUILD_DIR)/analyzer/$$(basename $$f .c).o || exit 1; \
+	done
+	@echo "[PASS] GCC -fanalyzer 0 warnings / 0 errors across all core translation units"
 
 clean:
 	@rm -rf $(BUILD_DIR)

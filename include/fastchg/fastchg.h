@@ -132,6 +132,7 @@ void fastchg_vendor_release(fastchg_ctx_t *ctx);
 fastchg_err_t fastchg_dynamic_adjust(fastchg_ctx_t *ctx, uint32_t target_mv, uint32_t target_ma,
                                      uint16_t step_mv, uint16_t interval_ms);
 
+fastchg_err_t fastchg_source_set_power_budget(fastchg_ctx_t *ctx, uint32_t max_mw, uint8_t active_slots_mask);
 fastchg_err_t fastchg_switch_mux_to_hub(fastchg_ctx_t *ctx);
 
 #if FASTCHG_ENABLE_SCANNER

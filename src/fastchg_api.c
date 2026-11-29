@@ -44,9 +44,7 @@ static void api_pd_wire_tap_bridge(void *user_ctx, bool is_tx, fastchg_sop_t sop
 #endif
 
 #else
-/* Compile-time no-op when the wire observer is disabled: avoids an unused
-   function diagnostic in builds without any D+/D- telemetry call sites. */
-#define api_emit_wire(...) ((void)0)
+#define api_emit_wire(ctx, dir, bus, proto, sop, mtype, is_ext, hdr, payload, len) ((void)0)
 #endif
 
 void fastchg_api_set_observer(fastchg_ctx_t *ctx, const fastchg_observer_t *obs) {
@@ -364,7 +362,7 @@ fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_bro
 #if FASTCHG_ENABLE_UFCS
     if (cfg->enable_ufcs_src && ctx->dpdm.state == DPDM_STATE_SRC_UFCS_ACTIVE) {
         uint32_t mv = (cfg->budget_mw >= 36000u) ? 11000u : 9000u;
-        uint32_t ma = (cfg->budget_mw * 1000u) / mv;
+        uint32_t ma = (uint32_t)(((uint64_t)cfg->budget_mw * 1000u) / mv);
         (void)dpdm_source_ufcs_push_power_change(&ctx->dpdm, mv, ma);
         api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, FASTCHG_PROTO_UFCS_2_0, 0u, UFCS_DATA_POWER_CHANGE, false, 0u, NULL, 6u);
     }
@@ -410,6 +408,9 @@ fastchg_err_t fastchg_api_plugin_set_vi(fastchg_ctx_t *ctx, uint32_t mv, uint32_
 void fastchg_api_plugin_stop(fastchg_ctx_t *ctx) { (void)ctx; }
 #endif
 
+fastchg_err_t fastchg_api_source_set_power_budget(fastchg_ctx_t *ctx, uint32_t max_mw, uint8_t active_slots_mask) {
+    return fastchg_source_set_power_budget(ctx, max_mw, active_slots_mask);
+}
 fastchg_err_t fastchg_api_set_limits(fastchg_ctx_t *ctx, const fastchg_limits_t *limits) { return fastchg_set_limits(ctx, limits); }
 fastchg_err_t fastchg_api_get_limits(const fastchg_ctx_t *ctx, fastchg_limits_t *out) { return fastchg_get_limits(ctx, out); }
 fastchg_err_t fastchg_api_dynamic_adjust(fastchg_ctx_t *ctx, uint32_t target_mv, uint32_t target_ma, uint16_t step_mv, uint16_t interval_ms) {

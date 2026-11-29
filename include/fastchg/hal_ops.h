@@ -79,6 +79,7 @@ typedef struct {
     fastchg_err_t (*set_vbus_bleed)(void *ctx, bool en);
     fastchg_err_t (*pulse_load)(void *ctx, uint32_t current_ma, uint16_t duration_ms);
     fastchg_err_t (*read_telemetry)(void *ctx, uint32_t *vbus_mv, int32_t *ibus_ma, int16_t *temp_deci_c);
+    fastchg_err_t (*lock_local_power)(void *ctx, bool lock);
     void *ctx;
 } fastchg_power_ops_t;
 

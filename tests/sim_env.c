@@ -175,28 +175,9 @@ static fastchg_err_t sim_ucpd_tx_packet(void *ctx, fastchg_sop_t sop, const uint
         uint16_t ehdr = pd_le16_read(&buf[2]);
         uint8_t chunked = pd_exthdr_chunked(ehdr), cnum = pd_exthdr_chunk_num(ehdr), req_c = pd_exthdr_req_chunk(ehdr);
         uint16_t dsize = pd_exthdr_data_size(ehdr);
-        if (!chunked && !req_c) {
-            /* Unchunked extended message carries the full payload in one frame. */
-            if (dsize <= FASTCHG_EXT_BUF_SIZE && dsize <= (uint16_t)(len - 4u)) {
-                memcpy(env->peer_last_ext_buf, &buf[4], dsize);
-            }
-            env->peer_last_ext_len = dsize;
-            if (mtype == PD_EXT_EXTENDED_CTRL && dsize >= 2u &&
-                env->peer_last_ext_buf[0] == PD_ECDB_EPR_KEEPALIVE) {
-                uint8_t ack[2] = { PD_ECDB_EPR_KEEPALIVE_ACK, 0u };
-                env->epr_ka_rx_count++;
-                sim_peer_send_ext(env, FASTCHG_SOP, PD_EXT_EXTENDED_CTRL, ack, 2u);
-            } else if (mtype == PD_EXT_GET_MANUF_INFO) {
-                uint8_t midb[16];
-                pd_le16_write(&midb[0], 0x2B01u); pd_le16_write(&midb[2], 0x0140u);
-                memcpy(&midb[4], "GaN-PD33-240", 12u);
-                sim_peer_send_ext(env, FASTCHG_SOP, PD_EXT_MANUF_INFO, midb, 16u);
-            }
-            return FASTCHG_OK;
-        }
-        if (chunked && !req_c) {
-            uint16_t off = (uint16_t)cnum * PD_MAX_CHUNK_BYTES;
-            uint16_t clen = ((uint32_t)(dsize - off) > PD_MAX_CHUNK_BYTES) ? PD_MAX_CHUNK_BYTES : (uint16_t)(dsize - off);
+        if (!req_c && (chunked || dsize <= PD_MAX_CHUNK_BYTES)) {
+            uint16_t off = chunked ? (uint16_t)(cnum * PD_MAX_CHUNK_BYTES) : 0u;
+            uint16_t clen = (off < dsize) ? (((uint32_t)(dsize - off) > PD_MAX_CHUNK_BYTES) ? PD_MAX_CHUNK_BYTES : (uint16_t)(dsize - off)) : 0u;
             if (off + clen <= FASTCHG_EXT_BUF_SIZE) { memcpy(&env->peer_last_ext_buf[off], &buf[4], clen); }
             if (off + clen < dsize) {
                 uint8_t rbuf[6];
@@ -438,6 +419,7 @@ static fastchg_err_t sim_pwr_bleed(void *ctx, bool en) {
     return FASTCHG_OK;
 }
 static fastchg_err_t sim_pwr_pulse(void *ctx, uint32_t ma, uint16_t dur) { (void)ma; (void)dur; ((sim_env_t *)ctx)->load_pulse_count++; return FASTCHG_OK; }
+static fastchg_err_t sim_pwr_lock_local(void *c, bool lock) { ((sim_env_t *)c)->local_power_locked = lock; return FASTCHG_OK; }
 static fastchg_err_t sim_pwr_read(void *ctx, uint32_t *mv, int32_t *ma, int16_t *tc) {
     sim_env_t *e = (sim_env_t *)ctx;
     if (mv) { *mv = e->vbus_mv; }
@@ -516,7 +498,7 @@ void sim_env_init(sim_env_t *env, fastchg_ctx_t *fc, pd_typec_port_mode_t mode) 
 
     s_pwr.set_vbus_target = sim_pwr_set; s_pwr.set_vbus_fet = sim_pwr_fet;
     s_pwr.set_vconn = sim_pwr_vconn; s_pwr.set_vbus_bleed = sim_pwr_bleed;
-    s_pwr.pulse_load = sim_pwr_pulse; s_pwr.read_telemetry = sim_pwr_read; s_pwr.ctx = env;
+    s_pwr.pulse_load = sim_pwr_pulse; s_pwr.read_telemetry = sim_pwr_read; s_pwr.lock_local_power = sim_pwr_lock_local; s_pwr.ctx = env;
 
     s_mux.set_channel = sim_mux_set; s_mux.get_channel = sim_mux_get; s_mux.ctx = env;
     s_bms.get_battery_count = sim_bms_cnt; s_bms.get_battery_info = sim_bms_info;

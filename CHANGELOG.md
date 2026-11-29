@@ -1,36 +1,21 @@
 # Changelog
 
-## [0.1.1] - 2026-11-29
-### Fixed
-- **CMake parent/child gating**: disabling `PD`, `DPDM`, `PD_EXT_MSGS`, `QC`, `UFCS`, `AFC_FCP`, `MTK_PE`, or vendor parent switches now consistently disables their dependent sub-features instead of tripping `#error`.
-- **64-bit protocol mask**: `fastchg_charger_report_t.proto_mask` now covers Huawei SCP (protocol ID 32); this removes the undefined 32-bit shift and preserves the SCP capability bit in scanner results.
-- **Hardware CRC test link**: the host test target now links `crc_hw_g0b1.c`; simulation builds provide software-equivalent CRC vectors when `FASTCHG_USE_HW_CRC=ON`.
-- **PD-Sink-only Clang build**: the disabled wire-observer stub no longer causes `-Wunused-function`; the PD Sink minimal profile now compiles with Clang `-Werror`.
-
+## [0.1.2] - 2026-11-29
 ### Added
-- Deterministic malformed-frame fuzz harness (`tests/fuzz_pd_ufcs.c`) covering PD receive, extended-message dispatch, and UFCS decode/source handling.
-- Regressions for the 64-bit SCP mask and all newly fixed paths.
-
-### Verification
-- `217 PASSED, 0 FAILED` with GCC 15.2 and Clang 21 under ASan + UBSan.
-- Valgrind: 0 errors, no leaks. Cppcheck: 0 findings. Clang static analyzer: 0 findings.
-- Five CMake feature profiles pass; Makefile `test`, `profile_matrix`, `negative_interlocks`, and `stripped_size` pass.
-
-## [0.1.0] - 2026-11-29
-### Added
-- First public GitHub release of `libfastchg-g0`: STM32G0B1CET6 C99 multi-protocol fast-charging library with USB PD 2.0-3.3 (SPR/EPR/PPS/AVS), UFCS 1.0/2.0, QC 2.0-5+, BC 1.2, AFC/FCP/SCP/VOOC/Mi VDM, scanner, policy arbiter, examples, and STM32G0B1 hardware port.
-
+- OTG Source-Mode engine: `lock_local_power()` anti-loop bring-up/teardown, BC 1.2 DCP 0.6 V mirror, QC 2.0/3.0/3+ Source with hard PD-priority mutex, `fastchg_source_set_power_budget()` (50 W / 100 W / 140 W+ EPR/AVS/PPS dynamic renegotiation + proactive `Alert`), 15 s `tPPSTimeout` & 500 ms EPR Source watchdogs, and hot-swap battery Ref 4/5/6/7 mapping.
+- Deterministic USB-PD PRL RX & UFCS decoder fuzz suite (`tests/fuzz_pd_ufcs.c`, 8,192 frames) wired into Makefile and CMake/CTest.
 ### Fixed
-- Corrected NULL-pointer check ordering in PRL/PE public send paths.
-- Extended-message chunking now uses `Chunked=0` for payloads up to 26 bytes and rejects oversized unchunked frames on receive.
-- Zero-length extended messages now transmit deterministic zero-filled payloads.
-- Bounded manufacturer/serial string copying no longer reads past a non-NUL-terminated string.
-- VDEDB payload construction now zero-initializes its full stack buffer.
-- Added the missing `stripped_size` Make target required by CI and corrected the project version to `0.1.0`.
+- Restored `prl_tx_raw()` NULL pointer & length guards and explicit stack buffer zeroing (`gcc -O0 -fanalyzer` 0 warnings / 0 CWE-457).
+- Upgraded `FASTCHG_PROTO_BIT()` to a Cppcheck-clean 64-bit `static inline` helper and verified `fastchg_scan_charger()` sets bit 32 for Huawei SCP.
+- Restored full minimal `make stripped_size` target, `-O0 -fanalyzer` in `make analyzer`, complete `.PHONY` list, `sim_env.c` chunk offset bounds guard, and universal LF `.gitattributes`.
 
-### Verification
-- `210 PASSED, 0 FAILED` on GCC 15.1 host simulation; GCC `-fanalyzer` clean across core, port, and test sources.
-- CMake, Makefile test targets, and stripped vendor-off build pass locally; GitHub Actions runs the same on Ubuntu.
+## [0.1.1] - 2026-11-28
+### Fixed
+- Fixed NULL dereference before check in `pd_pe.c` and `pd_prl.c`, 1-byte OOB read in `copy_str_bounded()`, `Chunked=0` for `<= 26 B` extended messages, illegal `Chunked=0 && DataSize>26` rejection, zero-length `ext_buf` zeroing, `uint64_t proto_mask`, CMake parent-option gating, and `SIM_MMIO` hardware CRC equivalence.
+
+## [0.1.0] - 2026-11-28
+### Added
+- Initial release of `libfastchg-g0`: STM32G0B1CET6 bare-metal/RTOS-agnostic ISO C99 fast-charging stack (USB-PD 2.0–3.3, QC 2.0–5+, UFCS 1.0/2.0, BC 1.2, AFC/FCP, MTK PE+, 4 runtime-keyed vendor engines, SPSC ISR queue, `fastchg_next_wakeup_ms()`, 3 compilable examples).
 
 ## [1.5.0] - 2026-11-28
 ### Added

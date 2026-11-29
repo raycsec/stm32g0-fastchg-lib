@@ -48,9 +48,9 @@ docs/               规范与寄存器核验矩阵、架构说明与移植文档
 
 | 配置 Profile | 核心 `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A：极简 PD-Sink-Only | `16,493 B` | `0 B` | `0 B` | `1,136 B` |
-| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `37,981 B` | `0 B` | `0 B` | `1,760 B` |
-| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `48,544 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile A：极简 PD-Sink-Only | `20,131 B` | `0 B` | `0 B` | `1,136 B` |
+| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `44,724 B` | `0 B` | `0 B` | `1,760 B` |
+| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `56,575 B` | `0 B` | `0 B` | `1,808 B` |
 
 ## 4. 项目集成步骤
 
@@ -67,7 +67,7 @@ target_link_libraries(firmware PRIVATE fastchg::core fastchg::stm32g0b1)
 4. 编译选项：`-std=c99 -Os -ffunction-sections -fdata-sections`，链接选项 `-Wl,--gc-sections`。
 
 ### 板级 Vtable 与 ISR 接入
-- 按 `include/fastchg/hal_ops.h` 实现 `fastchg_power_ops_t`、`fastchg_bms_ops_t`、`fastchg_cfg_ops_t`、`fastchg_mux_ops_t`（未使用表可传 `NULL`）。
+- 按 `include/fastchg/hal_ops.h` 实现 `fastchg_power_ops_t`（含 `lock_local_power(true/false)` 防止 `TPS2121` 等双输入开关 OTG 自环）、`fastchg_bms_ops_t`（支持热插拔电池槽 Ref 4/5/6+）、`fastchg_cfg_ops_t`、`fastchg_mux_ops_t`（未使用表可传 `NULL`）。
 - 在 `UCPD1`、`DMA1`、`ADC1` AWD 或 `TIM` 中断中调用 `fastchg_isr_push(&g_fc, ev_type, arg0, arg1, now_ms)` 入队；主循环调用 `fastchg_poll()` 消费无锁 SPSC 环形队列。
 
 ## 5. 使用方式与可运行示例
@@ -116,23 +116,21 @@ void app_loop(void) {
 | `CH442E` | GPIO SEL | `CH0` = MCU、`CH1` = USB 2.0 Hub | 与活跃 D+/D- 协议及 USB SOF 互锁 |
 
 ### 电气安全检查清单
-1. **抗倒灌与 `vSafe0V` 275 ms 泄放**：开启 Source VBUS FET 前调用 `fastchg_interlock_check_source_fet_enable(&g_fc.interlock, port_vbus_mv, sink_path_active)`（拦截 `> 800 mV`、Sink 通路活跃或 `FAULT_OVP` 锁存）。拔出时在 `pwr->set_vbus_bleed(true)` 接入泄放回路，保证 `275 ms` 内 VBUS 降至 `< 0.8 V`。
+1. **抗环路锁电、抗倒灌与 `vSafe0V` 275 ms 泄放**：Source 接入时先调用 `lock_local_power(true)` 再建立 `vSafe5V`，拔出泄放至 `vSafe0V`（`275 ms` 内 `<= 800 mV`）后调用 `lock_local_power(false)` 恢复外部供电优先。调用 `fastchg_source_set_power_budget(ctx, max_mw, active_slots_mask)` 可在 50 W / 100 W / 140 W+ EPR/AVS/PPS 档位间动态切换，并在放电中掉电降额时不断电退出 EPR。开启 Source VBUS FET 前调用 `fastchg_interlock_check_source_fet_enable(&g_fc.interlock, port_vbus_mv, sink_path_active)`（拦截 `> 800 mV`、Sink 通路活跃或 `FAULT_OVP` 锁存）。拔出时在 `pwr->set_vbus_bleed(true)` 接入泄放回路，保证 `275 ms` 内 VBUS 降至 `< 0.8 V`。
 2. **E-Marker 3 A / 5 A 与 20 V / 50 V EPR 门控**：未完成 `SOP'` E-Marker 认证前，请求 `> 3000 mA` 返回 `FASTCHG_ERR_CABLE_LIMIT`，请求 `> 20000 mV` 返回 `FASTCHG_ERR_INTERLOCK`。
 3. **`CH442E` 切换**：USB 枚举前先调用 `fastchg_api_dpdm_reset()` 再调用 `fastchg_api_switch_mux_to_hub()`。检测到 USB SOF 时拒绝 D+/D- 高压注入并返回 `FASTCHG_ERR_INTERLOCK`。
-4. **心跳定时**：在 `fastchg_next_wakeup_ms()` 到期前调用 `fastchg_poll()`，保证 `tPPSRequest`（`<= 8 s`）与 EPR KeepAlive（`<= 300 ms`）不超时。
+4. **PD 优先 QC 互斥与 Source 看门狗**：USB-PD 收到 `GoodCRC` 后立即通过 `FASTCHG_LOCK_PD_ACTIVE` 锁死 D+/D- BC 1.2 DCP（0.6 V 镜像）与 QC 2.0/3.0/3+（1.25 s 保持）源端状态机。在 `fastchg_next_wakeup_ms()` 到期前调用 `fastchg_poll()`，保证 `tPPSRequest`（`<= 8 s`）、Source 端 `15 s` `tPPSTimeout` Hard Reset 看门狗及 EPR KeepAlive（`<= 300 ms` / `500 ms` 源端看门狗）正常触发。
 5. **互锁错误处理**：`FASTCHG_ERR_INTERLOCK` 排查 `g_fc.interlock.last_violation_mask`；`FASTCHG_ERR_HW_FAULT` 断开 VBUS FET，遥测恢复安全后调用 `fastchg_api_set_fault_latch(&g_fc, false)` 解除。
 
 ## 7. 构建、测试与协议
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DFASTCHG_BUILD_TESTS=ON
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
 make clean && make all && make test
 make asan
+make analyzer
+make stripped_size
 make profile_matrix
 make negative_interlocks
-make stripped_size
 ```
 
 MIT License — 详见 [LICENSE](LICENSE)。

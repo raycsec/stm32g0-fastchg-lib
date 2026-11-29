@@ -63,7 +63,7 @@ int main(void) {
     static min_sink_hw_t hw;
     fastchg_ucpd_hal_t ucpd = { min_ucpd_init, min_ucpd_term, min_ucpd_sel, min_ucpd_cc,
                                 min_ucpd_tx, min_ucpd_hr, min_ucpd_hr, min_ucpd_hr, min_ucpd_en_rx, min_ucpd_bist, &hw };
-    fastchg_power_ops_t pwr = { min_set_vbus, NULL, NULL, NULL, NULL, min_read_tel, &hw };
+    fastchg_power_ops_t pwr = { min_set_vbus, NULL, NULL, NULL, NULL, min_read_tel, NULL, &hw };
     fastchg_time_ops_t tops = { min_now_ms, min_now_us, &hw };
     fastchg_init_t init;
     fastchg_session_info_t info;

@@ -39,7 +39,7 @@ static void build_scedb(const pd_ext_engine_t *eng, uint8_t out[25]) {
     out[9]  = eng->cfg ? eng->cfg->hw_rev : 0x10u;
     out[11] = 2u;
     out[12] = 0x01u;
-    out[21] = (uint8_t)((bat_cnt & 0x0Fu) << 4);
+    out[21] = (uint8_t)(((bat_cnt & 0x0Fu) << 4) | (bat_cnt & 0x0Fu));
     out[22] = 0x02u;
     out[23] = eng->active_source_pdp_w;
     out[24] = eng->cfg ? eng->cfg->max_pdp_w : eng->active_source_pdp_w;
@@ -97,7 +97,10 @@ static void build_ppssdb(const pd_ext_engine_t *eng, uint8_t out[4]) {
 #endif
 
 #if FASTCHG_ENABLE_PD_EXT_BATTERY
+static uint8_t map_bat_ref(uint8_t ref) { return (ref >= 4u) ? (uint8_t)(ref - 4u) : ref; }
+
 static uint32_t build_bsdo(const pd_ext_engine_t *eng, uint8_t slot) {
+    slot = map_bat_ref(slot);
     fastchg_battery_info_t bi;
     uint32_t info = 0u;
     memset(&bi, 0, sizeof(bi));
@@ -117,6 +120,7 @@ static uint32_t build_bsdo(const pd_ext_engine_t *eng, uint8_t slot) {
 }
 
 static void build_bcdb(const pd_ext_engine_t *eng, uint8_t slot, uint8_t out[9]) {
+    slot = map_bat_ref(slot);
     fastchg_battery_info_t bi;
     memset(out, 0, 9u);
     memset(&bi, 0, sizeof(bi));
@@ -144,7 +148,7 @@ static uint16_t build_midb(const pd_ext_engine_t *eng, uint8_t target, uint8_t r
     if (target == 1u && eng->bms && eng->bms->get_battery_info) {
         fastchg_battery_info_t bi;
         memset(&bi, 0, sizeof(bi));
-        if (eng->bms->get_battery_info(eng->bms->ctx, ref, &bi) == FASTCHG_OK &&
+        if (eng->bms->get_battery_info(eng->bms->ctx, (ref >= 4u) ? (uint8_t)(ref - 4u) : ref, &bi) == FASTCHG_OK &&
             (bi.flags & FASTCHG_BAT_PRESENT) != 0u) {
             pd_le16_write(&out[0], bi.vid);
             pd_le16_write(&out[2], bi.pid);
@@ -594,7 +598,6 @@ fastchg_err_t pd_ext_req_revision(pd_prl_t *prl, fastchg_sop_t sop) { return pd_
 fastchg_err_t pd_ext_send_vdedb(pd_prl_t *prl, uint32_t vdm_hdr, const uint8_t *payload, uint16_t len) {
     uint8_t buf[FASTCHG_EXT_BUF_SIZE];
     if (len > FASTCHG_EXT_BUF_SIZE - 4u || (len > 0u && !payload)) { return FASTCHG_ERR_INVALID_ARG; }
-    memset(buf, 0, sizeof(buf));
     pd_le32_write(buf, vdm_hdr);
     if (len > 0u) { memcpy(&buf[4], payload, len); }
     return pd_prl_send_ext(prl, FASTCHG_SOP, PD_EXT_VDEDB, buf, (uint16_t)(4u + len));

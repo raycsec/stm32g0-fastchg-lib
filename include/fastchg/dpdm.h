@@ -59,7 +59,9 @@ typedef enum {
     DPDM_STATE_MTK_PE_PULSING,
     DPDM_STATE_MTK_PE_ACTIVE,
     DPDM_STATE_SRC_LEGACY_ADV,
-    DPDM_STATE_SRC_UFCS_ACTIVE
+    DPDM_STATE_SRC_UFCS_ACTIVE,
+    DPDM_STATE_SRC_BC12_DCP,
+    DPDM_STATE_SRC_QC_READY
 } dpdm_state_t;
 
 typedef struct {
@@ -67,6 +69,8 @@ typedef struct {
     bool is_qc3_plus;
     int16_t pulses_pending;
     uint32_t last_pulse_ms;
+    uint32_t qc_hold_start_ms;
+    bool dm_mirrored;
 } dpdm_qc_overlay_t;
 
 typedef struct {

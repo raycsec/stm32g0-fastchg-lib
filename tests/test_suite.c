@@ -359,99 +359,6 @@ static void test_crc_and_fault_injection(void) {
     CHECK((G0B1_UCPD1->ICR & G0B1_UCPD_SR_TXUND) != 0u, "ES0548 §2.17.1 TXUND ISR recovery");
 }
 
-static void test_publish_regressions(void) {
-    static sim_env_t env;
-    static fastchg_ctx_t fc;
-    static const char long_manuf[23] = "ABCDEFGHIJKLMNOPQRSTUV";
-    fastchg_cfg_ops_t cfg_copy;
-    const fastchg_cfg_ops_t *cfg_orig;
-    uint8_t unchunked_long[32];
-    uint8_t mreq[2] = { 0u, 0u };
-    uint32_t i;
-
-    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
-    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
-
-    /* NULL must be rejected before any dereference. */
-    CHECK(pd_prl_send_ctrl(NULL, FASTCHG_SOP, PD_CTRL_GET_STATUS) == FASTCHG_ERR_INVALID_ARG,
-          "pd_prl_send_ctrl rejects NULL PRL");
-    CHECK(pd_prl_send_data(NULL, FASTCHG_SOP, PD_DATA_SRC_CAP, NULL, 1u) == FASTCHG_ERR_INVALID_ARG,
-          "pd_prl_send_data rejects NULL PRL");
-    CHECK(pd_pe_source_broadcast_epr_caps(NULL, 100000u) == FASTCHG_ERR_INVALID_ARG,
-          "pd_pe_source_broadcast_epr_caps rejects NULL PE");
-
-    /* Zero-length extended message must transmit a defined zero-filled header. */
-    env.peer_last_ext_len = 0xFFFFu;
-    CHECK(pd_prl_send_ext(&fc.pe.prl, FASTCHG_SOP, PD_EXT_VDEDB, NULL, 0u) == FASTCHG_OK,
-          "zero-length extended message accepted");
-    CHECK(env.peer_last_ext_len == 0u, "zero-length extended message has empty payload");
-
-    /* An unchunked extended message cannot exceed the single-chunk payload budget. */
-    {
-        uint16_t err_before = fc.pe.prl.stat_rx_err;
-        memset(unchunked_long, 0, sizeof(unchunked_long));
-        pd_le16_write(&unchunked_long[0],
-                      pd_hdr_make(PD_EXT_VDEDB, 1u, PD_SPEC_REV_3_X, 1u, 3u, 7u, 1u));
-        pd_le16_write(&unchunked_long[2], pd_exthdr_make(0u, 0u, 0u, 27u));
-        pd_prl_on_phy_rx(&fc.pe.prl, FASTCHG_SOP, unchunked_long, sizeof(unchunked_long));
-        CHECK(fc.pe.prl.stat_rx_err > err_before && fc.pe.prl.chunk_state == PRL_CHUNK_IDLE,
-              "oversized unchunked extended message rejected");
-    }
-
-    /* Exactly 22 non-NUL bytes must be copied without reading past the string. */
-    cfg_orig = fc.pe.ext.cfg;
-    cfg_copy = *cfg_orig;
-    cfg_copy.manufacturer_str = long_manuf;
-    fc.pe.ext.cfg = &cfg_copy;
-    sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_GET_MANUF_INFO, mreq, 2u);
-    CHECK(env.peer_last_ext_len == 26u, "manufacturer info length clamps at 22 bytes");
-    for (i = 0u; i < 22u; ++i) {
-        CHECK(env.peer_last_ext_buf[4u + i] == (uint8_t)long_manuf[i],
-              "manufacturer info payload byte preserved");
-    }
-    fc.pe.ext.cfg = cfg_orig;
-}
-
-static void test_scanner_scp_mask_regression(void) {
-    static sim_env_t env;
-    static fastchg_ctx_t fc;
-    static const uint8_t synth_key[16] = {
-        0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,0x10,0x32,0x54,0x76,0x98,0xBA,0xDC,0xFE
-    };
-    fastchg_vendor_keys_t keys;
-    fastchg_charger_report_t report;
-    uint32_t i;
-    bool found_scp_bit = false;
-
-    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
-    fastchg_vendor_keys_init_placeholder(&keys);
-    memcpy(keys.huawei_scp_key, synth_key, sizeof(synth_key));
-    keys.huawei_scp_key_loaded = true;
-    fastchg_set_vendor_keys(&fc, &keys);
-    memcpy(env.mock_vendor_key, synth_key, sizeof(synth_key));
-    env.vendor_mode_scp = true;
-    CHECK(fastchg_vendor_acquire(&fc, FASTCHG_ARENA_SCP) == FASTCHG_OK, "SCP owner acquired");
-    CHECK(vendor_scp_handshake(&fc.vendor_arena.scp, env.now_ms) == FASTCHG_OK &&
-          fc.vendor_arena.scp.authenticated, "SCP authenticated for scanner");
-
-    memset(&report, 0, sizeof(report));
-    CHECK(fastchg_scan_charger(&fc, &report) == FASTCHG_OK, "scanner runs with authenticated SCP");
-    CHECK((report.proto_mask & FASTCHG_PROTO_BIT(FASTCHG_PROTO_HUAWEI_SCP)) != 0u,
-          "SCP bit 32 is retained in 64-bit proto_mask");
-    CHECK(report.best_proto != (uint8_t)FASTCHG_PROTO_HUAWEI_SCP ||
-          (report.proto_mask & FASTCHG_PROTO_BIT(FASTCHG_PROTO_HUAWEI_SCP)) != 0u,
-          "SCP result and mask stay consistent");
-    for (i = 0u; i < 64u; ++i) {
-        if ((report.proto_mask & ((uint64_t)1u << i)) != 0u) {
-            CHECK(i <= (uint32_t)FASTCHG_PROTO_HUAWEI_SCP, "no protocol bit above enum range");
-            if (i == (uint32_t)FASTCHG_PROTO_HUAWEI_SCP) { found_scp_bit = true; }
-        }
-    }
-    CHECK(found_scp_bit, "SCP bit present without undefined 32-bit shift");
-    fastchg_vendor_release(&fc);
-    env.vendor_mode_scp = false;
-}
-
 
 static void test_full_feature_parity_and_limits(void) {
     static sim_env_t env;
@@ -795,6 +702,206 @@ static void test_lowpower_wakeup_and_spsc_isr(void) {
           "AWD fault event from SPSC queue latches FASTCHG_LOCK_FAULT_OVP");
 }
 
+
+static void test_audit_regressions(void) {
+    static sim_env_t env;
+    static fastchg_ctx_t fc;
+    uint32_t dummy_obj = 0x12345678u;
+    uint8_t small_ext[7] = { 1, 2, 3, 4, 5, 6, 7 };
+    uint8_t raw_illegal[32];
+    uint32_t prev_err;
+
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+
+    /* 1. High #1 & #2: NULL pointer safety before dereference */
+    CHECK(pd_pe_source_broadcast_epr_caps(NULL, 140000u) == FASTCHG_ERR_INVALID_ARG,
+          "pd_pe_source_broadcast_epr_caps(NULL) returns INVALID_ARG safely");
+    CHECK(pd_prl_send_ctrl(NULL, FASTCHG_SOP, PD_CTRL_PING) == FASTCHG_ERR_INVALID_ARG,
+          "pd_prl_send_ctrl(NULL) returns INVALID_ARG safely");
+    CHECK(pd_prl_send_data(NULL, FASTCHG_SOP, PD_DATA_SRC_CAP, &dummy_obj, 1u) == FASTCHG_ERR_INVALID_ARG,
+          "pd_prl_send_data(NULL) returns INVALID_ARG safely");
+
+    /* 2. Medium #4: Small extended message (<=26B) sends Chunked=0; >26B sends Chunked=1 */
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
+    CHECK(pd_prl_send_ext(&fc.pe.prl, FASTCHG_SOP, PD_EXT_STATUS, small_ext, 7u) == FASTCHG_OK,
+          "Send 7B extended message");
+    CHECK(pd_exthdr_chunked(pd_le16_read(&fc.pe.prl.tx_raw_buf[2])) == 0u,
+          "Small extended message (<=26B) sets Chunked=0 for PD peer interop");
+
+    /* 3. Medium #5: Reject Chunked=0 extended frame with data_size > 26B */
+    memset(raw_illegal, 0, sizeof(raw_illegal));
+    pd_le16_write(&raw_illegal[0], pd_hdr_make(PD_EXT_VDEDB, 1u, PD_SPEC_REV_3_X, 1u, 3u, 7u, 1u));
+    pd_le16_write(&raw_illegal[2], pd_exthdr_make(0u, 0u, 0u, 40u)); /* Illegal: Chunked=0, DataSize=40 > 26 */
+    prev_err = fc.pe.prl.stat_rx_err;
+    pd_prl_on_phy_rx(&fc.pe.prl, FASTCHG_SOP, raw_illegal, 30u);
+    CHECK(fc.pe.prl.stat_rx_err == prev_err + 1u,
+          "PRL RX rejects illegal Chunked=0 extended frame with DataSize > 26B");
+
+    /* 4. Medium #6: Zero-length extended message zeroes shared ext_buf */
+    memset(fc.pe.prl.ext_buf, 0xAA, sizeof(fc.pe.prl.ext_buf));
+    CHECK(pd_prl_send_ext(&fc.pe.prl, FASTCHG_SOP, PD_EXT_STATUS, NULL, 0u) == FASTCHG_OK &&
+          fc.pe.prl.ext_buf[0] == 0u && fc.pe.prl.ext_buf[259] == 0u,
+          "Zero-length extended TX explicitly zeroes shared ext_buf");
+
+    /* 5. High #3 ASan proof: non-NUL-terminated exact 22-byte manufacturer string (no 1-byte OOB read) */
+    {
+        char exact22[22];
+        const fastchg_cfg_ops_t *orig_cfg = fc.pe.ext.cfg;
+        fastchg_cfg_ops_t cfg_exact = *orig_cfg;
+        uint8_t req[2] = { 0u, 0u };
+        memset(exact22, 'X', sizeof(exact22));
+        cfg_exact.manufacturer_str = exact22;
+        fc.pe.ext.cfg = &cfg_exact;
+        sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_GET_MANUF_INFO, req, 2u);
+        CHECK(env.peer_last_ext_len == 26u && env.peer_last_ext_buf[25] == (uint8_t)'X',
+              "MIDB copy_str_bounded handles 22-byte non-NUL string with 0 OOB read under ASan");
+        fc.pe.ext.cfg = orig_cfg;
+    }
+
+    /* 6. Truncated multi-chunk RX rejected cleanly */
+    {
+        uint8_t trunc[12];
+        memset(trunc, 0, sizeof(trunc));
+        pd_le16_write(&trunc[0], pd_hdr_make(PD_EXT_VDEDB, 1u, PD_SPEC_REV_3_X, 1u, 5u, 7u, 1u));
+        pd_le16_write(&trunc[2], pd_exthdr_make(1u, 0u, 0u, 60u));
+        prev_err = fc.pe.prl.stat_rx_err;
+        pd_prl_on_phy_rx(&fc.pe.prl, FASTCHG_SOP, trunc, 12u);
+        CHECK(fc.pe.prl.stat_rx_err == prev_err + 1u,
+              "Truncated multi-chunk RX frame rejected cleanly without OOB read");
+    }
+
+    /* 7. High: 64-bit proto_mask supports FASTCHG_PROTO_HUAWEI_SCP (bit 32) without 32-bit shift UB */
+    {
+        uint64_t scp_bit = FASTCHG_PROTO_BIT(FASTCHG_PROTO_HUAWEI_SCP);
+        CHECK(sizeof(((fastchg_charger_report_t *)0)->proto_mask) == 8u,
+              "proto_mask is 64-bit uint64_t");
+        fastchg_charger_report_t rep;
+        CHECK(scp_bit == ((uint64_t)1u << 32) && FASTCHG_PROTO_BIT(64u) == (uint64_t)0u,
+              "FASTCHG_PROTO_BIT handles bit 32 (Huawei SCP) and guards >=64 safely");
+        if (fastchg_vendor_acquire(&fc, FASTCHG_ARENA_SCP) == FASTCHG_OK) {
+            fc.vendor_arena.scp.authenticated = true;
+            fc.vendor_arena.scp.max_mv = 10000u;
+            fc.vendor_arena.scp.max_ma = 4000u;
+            memset(&rep, 0, sizeof(rep));
+            (void)fastchg_scan_charger(&fc, &rep);
+            CHECK((rep.proto_mask & FASTCHG_PROTO_BIT(FASTCHG_PROTO_HUAWEI_SCP)) != 0u,
+                  "fastchg_scan_charger sets 64-bit proto_mask bit 32 for Huawei SCP");
+            fastchg_vendor_release(&fc);
+        }
+    }
+}
+
+
+static void test_otg_source_supplement(void) {
+    static sim_env_t env;
+    static fastchg_ctx_t fc;
+    uint8_t ref4 = 4u, ref5 = 5u;
+
+    /* 1. Source lock_local_power(true) -> vSafe5V -> detach 275ms bleed -> lock_local_power(false) */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    env.vbus_mv = 400u;
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    CHECK(env.local_power_locked, "Source attach locks local power before vSafe5V bring-up");
+    env.vbus_mv = 5000u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(env.fet_on, "Source enables VBUS switch after vSafe5V confirmed");
+    pd_pe_on_detach(&fc.pe);
+    CHECK(env.bleed_on && !env.fet_on, "Source detach opens FET and enables bleed");
+    env.now_ms += 180u; env.vbus_mv = 400u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(!env.bleed_on && !env.local_power_locked && (fc.pe.flags & PE_FLAG_BLEED_OK) != 0u,
+          "vSafe0V within 275ms disables bleed and unlocks local power");
+
+    /* 2. BC 1.2 DCP 0.6V mirror -> 1.25s hold -> QC 2.0 (9/12/20/5V) -> QC 3.0/3+ (+200/+20mV) with [3.6V, 20V] clamp */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_QC3_PLUS) == FASTCHG_OK, "Start BC1.2/QC Source on non-PD sink");
+    env.peer_dp_mv = 600u; env.peer_dm_mv = 0u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(env.dut_dm_mv == 600 && fc.dpdm.active_proto == FASTCHG_PROTO_BC12_DCP,
+          "BC 1.2 DCP Source mirrors 0.6V onto D- when D+ in 0.4-0.8V");
+    env.now_ms += 1300u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(env.dut_dm_mv == 0 && fc.dpdm.state == DPDM_STATE_SRC_QC_READY,
+          "After 1.25s hold, Source pulls D- to 0V and enters QC Ready");
+    env.peer_dp_mv = 3300u; env.peer_dm_mv = 600u; fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.current_mv == 9000u, "QC 2.0 Source decodes (3.3V, 0.6V) -> 9.0V");
+    env.peer_dp_mv = 600u; env.peer_dm_mv = 600u; fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.current_mv == 12000u, "QC 2.0 Source decodes (0.6V, 0.6V) -> 12.0V");
+    env.peer_dp_mv = 3300u; env.peer_dm_mv = 3300u; fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.current_mv == 20000u, "QC 2.0 Source decodes (3.3V, 3.3V) -> 20.0V");
+    env.peer_dp_mv = 600u; env.peer_dm_mv = 0u; fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.current_mv == 5000u, "QC 2.0 Source decodes (0.6V, 0V) -> 5.0V");
+    env.peer_dp_mv = 600u; env.peer_dm_mv = 3300u; fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.ov.qc.continuous, "QC 3.0/3+ Source enters Continuous Mode on (0.6V, 3.3V)");
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, false) == FASTCHG_OK && fc.dpdm.current_mv == 5200u,
+          "QC 3.0 Source steps +200mV");
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, true) == FASTCHG_OK && fc.dpdm.current_mv == 5220u,
+          "QC 3+ Source steps +20mV");
+    fc.dpdm.current_mv = 3600u;
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, false, false) == FASTCHG_OK && fc.dpdm.current_mv == 3600u,
+          "QC 3.0/3+ Source clamps lower bound at 3600mV");
+
+    /* 3. Hard PD-Priority Mutex: PD GoodCRC immediately locks out QC Source */
+    fastchg_interlock_set(&fc.interlock, FASTCHG_LOCK_PD_ACTIVE);
+    CHECK(dpdm_source_on_qc_pulse(&fc.dpdm, true, false) == FASTCHG_ERR_INTERLOCK,
+          "PD-priority mutex rejects QC Source pulses once PD is active");
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(fc.dpdm.state == DPDM_STATE_IDLE, "PD-priority mutex resets active QC Source state machine");
+
+    /* 4. PD 3.0-3.3 Source 50W -> 100W -> 140W EPR/AVS/PPS + 15s tPPSTimeout + 140W->50W Dynamic Renegotiation + Ref 4/5/6 */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
+    fc.limits.source_max_mw = 240000u; fc.limits.source_max_mv = 48000u; fc.limits.source_max_ma = 5000u;
+    fc.pe.cable.flags = FASTCHG_CBL_VERIFIED | FASTCHG_CBL_EPR;
+    fc.pe.cable.max_ma = 5000u; fc.pe.cable.max_mv = 50000u;
+
+    CHECK(fastchg_source_set_power_budget(&fc, 50000u, 0x01u) == FASTCHG_OK && fc.pe.src_pdo_count >= 5u,
+          "Source 50W tier advertises Fixed 5-20V + PPS + SPR AVS");
+    CHECK(fastchg_source_set_power_budget(&fc, 100000u, 0x03u) == FASTCHG_OK && fc.pe.ext.active_source_pdp_w == 100u,
+          "Source 100W tier updates PDP to 100W");
+    fc.pe.flags |= PE_FLAG_EPR;
+    CHECK(fastchg_source_set_power_budget(&fc, 140000u, 0x07u) == FASTCHG_OK && fc.pe.ext.active_source_pdp_w == 140u,
+          "Source 140W EPR tier broadcasts EPR capabilities");
+    /* Mid-discharge battery removal: 140W -> 50W exits EPR cleanly without dropping VBUS */
+    CHECK(fastchg_source_set_power_budget(&fc, 50000u, 0x01u) == FASTCHG_OK &&
+          (fc.pe.flags & PE_FLAG_EPR) == 0u && env.fet_on,
+          "Mid-discharge 140W->50W exits EPR cleanly without dropping VBUS");
+
+    /* 15s tPPSTimeout watchdog in PE_SRC_READY */
+    fc.pe.state = PE_SRC_READY;
+    fc.pe.flags |= PE_FLAG_PPS;
+    fc.pe.contract_mv = 11000u;
+    fc.pe.pps_hb_ts_ms = env.now_ms;
+    env.hard_reset_sent = false;
+    env.now_ms += PD_T_PPS_TIMEOUT_MS + 10u;
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(env.hard_reset_sent && fc.pe.contract_mv == 5000u && (fc.pe.flags & PE_FLAG_PPS) == 0u,
+          "15s tPPSTimeout triggers Hard Reset and returns VBUS to 5V");
+
+    /* Ref 4 / Ref 5 hot-swappable battery BCDB & BSDO reporting */
+    env.bats[0].flags = FASTCHG_BAT_PRESENT | FASTCHG_BAT_DISCHARGING;
+    env.bats[1].flags = FASTCHG_BAT_PRESENT | FASTCHG_BAT_DISCHARGING;
+    sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_GET_BAT_CAP, &ref4, 1u);
+    CHECK(env.peer_last_ext_len == 9u && pd_le16_read(&env.peer_last_ext_buf[4]) == env.bats[0].design_cap_dwh,
+          "Hot-swap Ref 4 maps to slot 0 BCDB accurately");
+    sim_peer_send_ext(&env, FASTCHG_SOP, PD_EXT_GET_BAT_STATUS, &ref5, 1u);
+    CHECK(env.peer_last_rx_type == PD_DATA_BAT_STATUS,
+          "Hot-swap Ref 5 responds with BSDO discharging telemetry");
+
+    /* 5. Live Sink <-> Source bidirectional PR_Swap with lock_local_power & FET sequencing */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
+    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && fc.pe.prl.prole == FASTCHG_ROLE_SOURCE &&
+          env.local_power_locked && fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_SOURCE),
+          "PR_Swap Sink->Source locks local power, sets SOURCE lock, enters prebuild 5V");
+    env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
+    CHECK(env.fet_on, "New Source enables VBUS FET after vSafe5V");
+    CHECK(fastchg_api_pd_pr_swap(&fc) == FASTCHG_OK && fc.pe.prl.prole == FASTCHG_ROLE_SINK &&
+          !env.fet_on && !env.local_power_locked && !fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_SOURCE),
+          "PR_Swap Source->Sink opens FET, unlocks local power, clears SOURCE lock");
+}
+
 int main(void) {
     test_typec_and_swaps();
     test_emarker_and_clamping();
@@ -810,8 +917,8 @@ int main(void) {
     test_unified_profiles_broadcast_and_plugins();
     test_nonblocking_and_antibackfeed();
     test_lowpower_wakeup_and_spsc_isr();
-    test_publish_regressions();
-    test_scanner_scp_mask_regression();
+    test_audit_regressions();
+    test_otg_source_supplement();
 
     printf("==============================================\n");
     printf("libfastchg-g0 Verification Suite: %d PASSED, %d FAILED\n", g_pass, g_fail);

@@ -24,6 +24,7 @@ typedef struct {
     bool fet_on;
     bool vconn_on;
     bool bleed_on;
+    bool local_power_locked;
     uint32_t load_pulse_count;
 
     /* CH442E Mux mock */

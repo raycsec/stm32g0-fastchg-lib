@@ -79,6 +79,8 @@ typedef struct {
     uint16_t src_target_ma;
     uint32_t bleed_start_ms;
     uint32_t src_re_adv_count;
+    uint8_t active_slots_mask;
+    bool src_pd_goodcrc_seen;
 #endif
 
     uint8_t snk_pdo_count;
@@ -149,6 +151,7 @@ fastchg_err_t pd_pe_interrogate_peer(pd_pe_t *pe);
 
 #if FASTCHG_ENABLE_PD_SOURCE
 fastchg_err_t pd_pe_source_set_pdos(pd_pe_t *pe, const uint32_t *pdos, uint8_t count);
+fastchg_err_t pd_pe_source_set_power_budget(pd_pe_t *pe, uint32_t max_mw, uint8_t active_slots_mask);
 fastchg_err_t pd_pe_source_update_power_budget(pd_pe_t *pe, uint32_t budget_mw,
                                                bool allow_pps, bool allow_spr_avs);
 #if FASTCHG_ENABLE_PD_EPR

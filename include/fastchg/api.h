@@ -159,6 +159,7 @@ fastchg_err_t fastchg_api_get_local_profiles(const fastchg_ctx_t *ctx, fastchg_p
 fastchg_err_t fastchg_api_request_profile(fastchg_ctx_t *ctx, const fastchg_power_profile_t *prof,
                                           uint32_t target_mv, uint32_t target_ma);
 fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_broadcast_cfg_t *cfg);
+fastchg_err_t fastchg_api_source_set_power_budget(fastchg_ctx_t *ctx, uint32_t max_mw, uint8_t active_slots_mask);
 fastchg_err_t fastchg_api_set_limits(fastchg_ctx_t *ctx, const fastchg_limits_t *limits);
 fastchg_err_t fastchg_api_get_limits(const fastchg_ctx_t *ctx, fastchg_limits_t *out);
 fastchg_err_t fastchg_api_dynamic_adjust(fastchg_ctx_t *ctx, uint32_t target_mv, uint32_t target_ma,

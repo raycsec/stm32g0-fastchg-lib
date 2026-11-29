@@ -48,9 +48,9 @@ Measured with `gcc 12.2.0` (`-std=c99 -Wall -Wextra -Wpedantic -Werror -Os -ffun
 
 | Profile | Core `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A: Minimal PD-Sink-Only | `16,493 B` | `0 B` | `0 B` | `1,136 B` |
-| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `37,981 B` | `0 B` | `0 B` | `1,760 B` |
-| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `48,544 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile A: Minimal PD-Sink-Only | `20,131 B` | `0 B` | `0 B` | `1,136 B` |
+| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `44,724 B` | `0 B` | `0 B` | `1,760 B` |
+| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `56,575 B` | `0 B` | `0 B` | `1,808 B` |
 
 ## 4. Integration Steps
 
@@ -67,7 +67,7 @@ target_link_libraries(firmware PRIVATE fastchg::core fastchg::stm32g0b1)
 4. Flags: `-std=c99 -Os -ffunction-sections -fdata-sections` and linker `-Wl,--gc-sections`.
 
 ### Board Vtables & ISR Wiring
-- Implement `fastchg_power_ops_t`, `fastchg_bms_ops_t`, `fastchg_cfg_ops_t`, and `fastchg_mux_ops_t` from `include/fastchg/hal_ops.h` (unused tables may be `NULL`).
+- Implement `fastchg_power_ops_t` (including `lock_local_power(true/false)` for anti-loop dual-input muxes such as `TPS2121`), `fastchg_bms_ops_t` (hot-swappable slots Ref 4/5/6+), `fastchg_cfg_ops_t`, and `fastchg_mux_ops_t` from `include/fastchg/hal_ops.h` (unused tables may be `NULL`).
 - From `UCPD1`, `DMA1`, `ADC1` AWD, or `TIM` ISRs, push events via `fastchg_isr_push(&g_fc, ev_type, arg0, arg1, now_ms)`; `fastchg_poll()` drains the lock-free SPSC ring buffer in thread context.
 
 ## 5. Usage & Runnable Examples
@@ -116,23 +116,21 @@ void app_loop(void) {
 | `CH442E` | GPIO SEL | `CH0` = MCU, `CH1` = USB 2.0 Hub | Interlocked against active D+/D- protocols and USB SOF |
 
 ### Electrical Precautions
-1. **Anti-Backfeed & `vSafe0V` 275 ms Bleed**: Check `fastchg_interlock_check_source_fet_enable(&g_fc.interlock, port_vbus_mv, sink_path_active)` before closing Source VBUS FET (rejects `> 800 mV`, active Sink path, or latched `FAULT_OVP`). Wire a discharge circuit to `pwr->set_vbus_bleed(true)` so VBUS falls `< 0.8 V` within `275 ms` on detach.
+1. **Anti-Loop Power Lock, Anti-Backfeed & `vSafe0V` 275 ms Bleed**: On Source attach, `lock_local_power(true)` is invoked before `vSafe5V` bring-up and `lock_local_power(false)` is restored only after `vSafe0V` (`<= 800 mV` within `275 ms`). Call `fastchg_source_set_power_budget(ctx, max_mw, active_slots_mask)` to dynamically step between 50 W / 100 W / 140 W+ EPR/AVS/PPS tiers or exit EPR mid-discharge without dropping VBUS.  Check `fastchg_interlock_check_source_fet_enable(&g_fc.interlock, port_vbus_mv, sink_path_active)` before closing Source VBUS FET (rejects `> 800 mV`, active Sink path, or latched `FAULT_OVP`). Wire a discharge circuit to `pwr->set_vbus_bleed(true)` so VBUS falls `< 0.8 V` within `275 ms` on detach.
 2. **E-Marker 3 A / 5 A & 20 V / 50 V EPR Gating**: Requests `> 3000 mA` return `FASTCHG_ERR_CABLE_LIMIT` and `> 20000 mV` return `FASTCHG_ERR_INTERLOCK` until `SOP'` E-Marker verification completes.
 3. **`CH442E` Switching**: Call `fastchg_api_dpdm_reset()` then `fastchg_api_switch_mux_to_hub()` before USB enumeration. USB SOF blocks D+/D- fast-charge injection with `FASTCHG_ERR_INTERLOCK`.
-4. **Heartbeat Timers**: Service `fastchg_poll()` before `fastchg_next_wakeup_ms()` expires so `tPPSRequest` (`<= 8 s`) and EPR KeepAlive (`<= 300 ms`) do not time out.
+4. **PD-Priority QC Mutex & Source Watchdogs**: D+/D- BC 1.2 DCP (0.6 V mirror) and QC 2.0/3.0/3+ Source (1.25 s hold) are locked out immediately upon USB-PD `GoodCRC` (`FASTCHG_LOCK_PD_ACTIVE`). Service `fastchg_poll()` before `fastchg_next_wakeup_ms()` expires so `tPPSRequest` (`<= 8 s`), Source `tPPSTimeout` (`15 s` Hard Reset watchdog), and EPR KeepAlive (`<= 300 ms` / `500 ms` Source watchdog) stay synchronized.
 5. **Interlock Errors**: On `FASTCHG_ERR_INTERLOCK`, check `g_fc.interlock.last_violation_mask`; on `FASTCHG_ERR_HW_FAULT`, open VBUS FET and clear via `fastchg_api_set_fault_latch(&g_fc, false)` only after telemetry returns to safe limits.
 
 ## 7. Build, Verification & License
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=MinSizeRel -DFASTCHG_BUILD_TESTS=ON
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
 make clean && make all && make test
 make asan
+make analyzer
+make stripped_size
 make profile_matrix
 make negative_interlocks
-make stripped_size
 ```
 
 MIT License — see [LICENSE](LICENSE).

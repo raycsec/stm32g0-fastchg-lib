@@ -112,6 +112,9 @@
 #define PD_T_CHUNK_RESP_MS          25u
 #define PD_T_CC_DEBOUNCE_MS         120u
 #define PD_T_PD_DEBOUNCE_MS         15u
+#define PD_T_SRC_ATTACH_DEB_MS      100u
+#define PD_T_PPS_TIMEOUT_MS         15000u
+#define PD_T_EPR_SRC_TIMEOUT_MS     500u
 #define PD_MAX_CHUNK_BYTES          26u
 
 static inline uint16_t pd_hdr_make(uint8_t type, uint8_t drole, uint8_t rev,

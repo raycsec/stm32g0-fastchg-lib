@@ -199,7 +199,9 @@ fastchg_err_t dpdm_source_on_qc_pulse(dpdm_engine_t *eng, bool inc, bool is_qc3_
     uint16_t step = is_qc3_plus ? 20u : 200u;
     uint32_t next_mv;
     uint32_t max_mv = (eng && eng->limits && eng->limits->source_max_mv > 0u) ? eng->limits->source_max_mv : 20000u;
-    if (!eng || eng->state != DPDM_STATE_SRC_LEGACY_ADV) { return FASTCHG_ERR_NOT_READY; }
+    if (!eng) { return FASTCHG_ERR_INVALID_ARG; }
+    if (eng->interlock && fastchg_interlock_has(eng->interlock, FASTCHG_LOCK_PD_ACTIVE)) { return FASTCHG_ERR_INTERLOCK; }
+    if (eng->state != DPDM_STATE_SRC_LEGACY_ADV && eng->state != DPDM_STATE_SRC_QC_READY && eng->state != DPDM_STATE_SRC_BC12_DCP) { return FASTCHG_ERR_NOT_READY; }
     next_mv = inc ? ((uint32_t)eng->current_mv + step) : ((eng->current_mv > step) ? ((uint32_t)eng->current_mv - step) : 3600u);
     if (next_mv > max_mv) { next_mv = max_mv; }
     if (next_mv < 3600u) { next_mv = 3600u; }
@@ -320,7 +322,8 @@ fastchg_err_t dpdm_sink_ufcs_request(dpdm_engine_t *eng, uint32_t mv, uint32_t m
     if (!eng || eng->state != DPDM_STATE_UFCS_ACTIVE) { return FASTCHG_ERR_NOT_READY; }
     if (eng->limits) { fastchg_clamp_sink_vi(eng->limits, &mv, &ma); }
     /* UFCS 2.0 40W auth-free ceiling unless authenticated */
-    if (!eng->ov.ufcs.authenticated && eng->ov.ufcs.ver >= UFCS_VER_2_0 && (mv * ma) / 1000u > 40000u) {
+    if (mv == 0u) { return FASTCHG_ERR_INVALID_ARG; }
+    if (!eng->ov.ufcs.authenticated && eng->ov.ufcs.ver >= UFCS_VER_2_0 && ((uint64_t)mv * ma) / 1000u > 40000u) {
         ma = 40000000u / mv;
     }
     for (i = 0; i < eng->ov.ufcs.cap_count; ++i) {
@@ -540,6 +543,27 @@ fastchg_err_t dpdm_source_start(dpdm_engine_t *eng, fastchg_proto_t adv_proto) {
     eng->src_adv_proto = (uint8_t)adv_proto;
     eng->active_proto = (uint8_t)adv_proto;
     if (eng->mux && eng->mux->set_channel) { (void)eng->mux->set_channel(eng->mux->ctx, FASTCHG_MUX_CH0_MCU); }
+    if (eng->interlock && fastchg_interlock_has(eng->interlock, FASTCHG_LOCK_PD_ACTIVE)) {
+        return FASTCHG_ERR_INTERLOCK;
+    }
+    if (adv_proto == FASTCHG_PROTO_BC12_DCP || adv_proto == FASTCHG_PROTO_QC2_0 ||
+        adv_proto == FASTCHG_PROTO_QC3_0 || adv_proto == FASTCHG_PROTO_QC3_PLUS) {
+        if (eng->hw->set_mode) { (void)eng->hw->set_mode(eng->hw->ctx, FASTCHG_DPDM_MODE_DAC_ADC); }
+        /* A real DCP source must drive D+ and D- to 0.6 V itself.  Without this
+           the lines stay Hi-Z and a charging sink never detects a DCP. */
+        if (eng->hw->set_dp_mv) { (void)eng->hw->set_dp_mv(eng->hw->ctx, 600); }
+        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
+        if (eng->pwr && eng->pwr->set_vbus_target) {
+            (void)eng->pwr->set_vbus_target(eng->pwr->ctx, 5000u, 3000u, 15u);
+        }
+        eng->state = DPDM_STATE_SRC_BC12_DCP;
+        eng->current_mv = 5000u; eng->current_ma = 3000u;
+        eng->state_ts_ms = dpdm_now(eng);
+#if FASTCHG_ENABLE_QC
+        eng->ov.qc.qc_hold_start_ms = 0u; eng->ov.qc.dm_mirrored = false; eng->ov.qc.continuous = false;
+#endif
+        return FASTCHG_OK;
+    }
 #if FASTCHG_ENABLE_UFCS
     if (adv_proto == FASTCHG_PROTO_UFCS_1_0 || adv_proto == FASTCHG_PROTO_UFCS_2_0) {
         eng->ov.ufcs.ver = (adv_proto == FASTCHG_PROTO_UFCS_2_0) ? UFCS_VER_2_0 : UFCS_VER_1_0;
@@ -664,6 +688,68 @@ void dpdm_tick(dpdm_engine_t *eng, uint32_t now_ms) {
                 }
             }
             break;
+        case DPDM_STATE_SRC_BC12_DCP:
+            if (eng->interlock && fastchg_interlock_has(eng->interlock, FASTCHG_LOCK_PD_ACTIVE)) {
+                dpdm_reset(eng); break;
+            }
+            if (eng->hw && eng->hw->read_dpdm_mv) {
+                uint32_t dp_mv = 0u, dm_mv = 0u;
+                (void)eng->hw->read_dpdm_mv(eng->hw->ctx, &dp_mv, &dm_mv);
+                if (dp_mv >= 400u && dp_mv <= 800u) {
+#if FASTCHG_ENABLE_QC
+                    if (!eng->ov.qc.dm_mirrored) {
+                        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
+                        eng->ov.qc.dm_mirrored = true;
+                        eng->ov.qc.qc_hold_start_ms = now_ms;
+                        eng->active_proto = FASTCHG_PROTO_BC12_DCP;
+                    } else if ((now_ms - eng->ov.qc.qc_hold_start_ms) >= 1250u) {
+                        if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 0); }
+                        eng->state = DPDM_STATE_SRC_QC_READY;
+                        eng->active_proto = FASTCHG_PROTO_QC2_0;
+                    }
+#else
+                    if (eng->hw->set_dm_mv) { (void)eng->hw->set_dm_mv(eng->hw->ctx, 600); }
+                    eng->active_proto = FASTCHG_PROTO_BC12_DCP;
+#endif
+                } else {
+#if FASTCHG_ENABLE_QC
+                    eng->ov.qc.dm_mirrored = false;
+#endif
+                }
+            }
+            break;
+#if FASTCHG_ENABLE_QC
+        case DPDM_STATE_SRC_QC_READY:
+            if (eng->interlock && fastchg_interlock_has(eng->interlock, FASTCHG_LOCK_PD_ACTIVE)) {
+                dpdm_reset(eng); break;
+            }
+            if (eng->hw && eng->hw->read_dpdm_mv) {
+                uint32_t dp_mv = 0u, dm_mv = 0u, tgt_mv = 0u;
+                (void)eng->hw->read_dpdm_mv(eng->hw->ctx, &dp_mv, &dm_mv);
+                if (dp_mv >= 400u && dp_mv <= 800u && dm_mv >= 2700u) {
+                    eng->ov.qc.continuous = true;
+                    eng->active_proto = FASTCHG_PROTO_QC3_0;
+                } else {
+                    eng->ov.qc.continuous = false;
+                    if (dp_mv >= 2700u && dm_mv >= 400u && dm_mv <= 800u) { tgt_mv = 9000u; }
+                    else if (dp_mv >= 400u && dp_mv <= 800u && dm_mv >= 400u && dm_mv <= 800u) { tgt_mv = 12000u; }
+                    else if (dp_mv >= 2700u && dm_mv >= 2700u) { tgt_mv = 20000u; }
+                    else if (dp_mv >= 400u && dp_mv <= 800u && dm_mv < 300u) { tgt_mv = 5000u; }
+                    if (tgt_mv > 0u && tgt_mv != eng->current_mv) {
+                        if (eng->limits && eng->limits->source_max_mv > 0u && tgt_mv > eng->limits->source_max_mv) {
+                            tgt_mv = eng->limits->source_max_mv;
+                        }
+                        eng->current_mv = (uint16_t)tgt_mv;
+                        eng->active_proto = FASTCHG_PROTO_QC2_0;
+                        if (eng->pwr && eng->pwr->set_vbus_target) {
+                            uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
+                            (void)eng->pwr->set_vbus_target(eng->pwr->ctx, tgt_mv, 3000u, slew);
+                        }
+                    }
+                }
+            }
+            break;
+#endif
         default: break;
     }
 }
