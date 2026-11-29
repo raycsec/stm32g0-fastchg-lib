@@ -14,6 +14,59 @@
 #define G0B1_POLL_GUARD_MAX           200000u
 #endif
 
+#if !defined(FASTCHG_STM32G0B1_SIM_MMIO) && (defined(__ARM_ARCH) || defined(__arm__))
+static inline uint32_t g0b1_dpdm_irq_save(void) {
+    uint32_t primask;
+    __asm volatile ("mrs %0, primask\n cpsid i" : "=r"(primask) :: "memory");
+    return primask;
+}
+static inline void g0b1_dpdm_irq_restore(uint32_t primask) {
+    if ((primask & 1u) == 0u) {
+        __asm volatile ("cpsie i" ::: "memory");
+    }
+}
+#else
+static uint32_t g0b1_dpdm_irq_save(void) { return 0u; }
+static void g0b1_dpdm_irq_restore(uint32_t primask) { (void)primask; }
+#endif
+
+static void g0b1_tim3_cancel_qc_pulse(fastchg_g0b1_port_t *port) {
+    uint32_t irq_state = g0b1_dpdm_irq_save();
+    G0B1_TIM3->DIER &= ~1u;
+    G0B1_TIM3->CR1 = 0u;
+    G0B1_TIM3->SR = 0u;
+    if (port) {
+        port->qc_pulse_active = false;
+    }
+    g0b1_dpdm_irq_restore(irq_state);
+}
+
+static uint32_t g0b1_sysclk(const fastchg_g0b1_port_t *port) {
+    return (port && port->sysclk_hz >= 1000000u) ? port->sysclk_hz : 64000000u;
+}
+
+static uint16_t g0b1_tim3_1us_psc(const fastchg_g0b1_port_t *port) {
+    uint32_t mhz = g0b1_sysclk(port) / 1000000u;
+    return (mhz > 1u) ? (uint16_t)(mhz - 1u) : 0u;
+}
+
+static uint32_t g0b1_tim2_1ms_psc(const fastchg_g0b1_port_t *port) {
+    uint32_t khz = g0b1_sysclk(port) / 1000u;
+    return (khz > 1u) ? (khz - 1u) : 0u;
+}
+
+static uint32_t g0b1_usart_brr(const fastchg_g0b1_port_t *port, uint32_t baud) {
+    uint32_t clk = g0b1_sysclk(port);
+    if (baud == 0u) { baud = 115200u; }
+    return (clk + (baud / 2u)) / baud;
+}
+
+void fastchg_g0b1_set_sysclk(fastchg_g0b1_port_t *port, uint32_t sysclk_hz) {
+    if (port && sysclk_hz >= 1000000u) {
+        port->sysclk_hz = sysclk_hz;
+    }
+}
+
 static void g0b1_dmamux_set(uint8_t dma1_ch_idx, uint8_t req_id) {
     /* ES0548 §2.5.4 safe DMAMUX channel update */
     G0B1_DMA1->CH[dma1_ch_idx].CCR &= ~1u;
@@ -38,6 +91,14 @@ static void g0b1_gpioa_dpdm_analog(void) {
     G0B1_GPIOA->MODER |= G0B1_GPIOA_DPDM_MODER_MASK;
     G0B1_GPIOA->PUPDR &= ~G0B1_GPIOA_DPDM_MODER_MASK;
 }
+
+#ifndef FASTCHG_STM32G0B1_SIM_MMIO
+static void g0b1_tim3_delay_us(uint16_t us) {
+    uint16_t start = (uint16_t)(G0B1_TIM3->CNT & 0xFFFFu);
+    uint32_t guard = ((uint32_t)us + 20u) * 64u;
+    while ((uint16_t)((uint16_t)(G0B1_TIM3->CNT & 0xFFFFu) - start) < us && --guard > 0u) {}
+}
+#endif
 
 static fastchg_err_t g0b1_mux_set(void *ctx, fastchg_mux_channel_t ch) {
     fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
@@ -95,15 +156,17 @@ void fastchg_g0b1_adc_awd_init(fastchg_g0b1_port_t *port, uint16_t vbus_ovp_raw,
         while ((G0B1_ADC1->CR & 1u) != 0u && --guard > 0u) {}
 #endif
     }
-    /* RM0444 §15.3.1-2: DMAEN must be 0 and CKMODE=01b (PCLK/2 = 32 MHz <= 35 MHz) BEFORE ADCAL */
+    /* RM0444 §15.3.1-2: DMAEN must be 0 and CKMODE=01b (PCLK/2 <= 35 MHz) BEFORE ADCAL */
     G0B1_ADC1->CFGR1 &= ~1u;
     G0B1_ADC1->CFGR2 = (1u << 30);
     /* Enable ADC voltage regulator (ADVREGEN = bit 28) & calibrate per RM0444 §15.3.1 */
     G0B1_ADC1->CR |= (1u << 28);
 #ifndef FASTCHG_STM32G0B1_SIM_MMIO
     {
+        uint32_t iters = g0b1_sysclk(port) / 40000u; /* >= 25 us at any sysclk (tADCVREG_STUP = 20 us) */
         volatile uint32_t d;
-        for (d = 0u; d < 1600u; ++d) {} /* >= 25 us @ 64 MHz (tADCVREG_STUP = 20 us) */
+        if (iters < 400u) { iters = 400u; }
+        for (d = 0u; d < iters; ++d) {}
     }
     G0B1_ADC1->CR |= (1u << 31); /* ADCAL */
     guard = G0B1_POLL_GUARD_MAX;
@@ -150,12 +213,13 @@ void fastchg_g0b1_adc_awd_init(fastchg_g0b1_port_t *port, uint16_t vbus_ovp_raw,
 }
 
 static fastchg_err_t g0b1_dpdm_set_mode(void *ctx, fastchg_dpdm_hw_mode_t mode) {
-    (void)ctx;
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
     G0B1_RCC->AHBENR  |= (1u << 0);                           /* DMA1EN */
     G0B1_RCC->APBENR1 |= (1u << 29) | (1u << 18) | (1u << 1); /* DAC1, USART3, TIM3 */
     G0B1_RCC->APBENR2 |= (1u << 0);                           /* SYSCFG/COMP */
     (void)G0B1_RCC->APBENR1;
 
+    g0b1_tim3_cancel_qc_pulse(port);
     if (mode == FASTCHG_DPDM_MODE_HIZ) {
         G0B1_DAC1->CR &= ~((1u << 0) | (1u << 16));
         G0B1_USART3->CR1 &= ~1u;
@@ -175,19 +239,25 @@ static fastchg_err_t g0b1_dpdm_set_mode(void *ctx, fastchg_dpdm_hw_mode_t mode) 
         G0B1_GPIOA->OTYPER |= (1u << 5);
         G0B1_GPIOA->AFR[0] = (G0B1_GPIOA->AFR[0] & ~(0xFu << 20)) | (4u << 20);
         G0B1_GPIOA->MODER = (G0B1_GPIOA->MODER & ~(3u << 10)) | (2u << 10);
-        /* USART3 half-duplex single-wire 115200 bps @ 64 MHz (BRR = 556) + DMA */
+        /* USART3 half-duplex single-wire 115200 bps computed from sysclk_hz + DMA */
         G0B1_USART3->CR1 = 0u;
-        G0B1_USART3->BRR = 556u;
+        G0B1_USART3->BRR = g0b1_usart_brr(port, 115200u);
         G0B1_USART3->CR3 = (1u << 3) | (1u << 6) | (1u << 7); /* HDSEL, DMAR, DMAT */
         g0b1_dmamux_set(1u, G0B1_DMAMUX_REQ_USART3_RX);
         g0b1_dmamux_set(2u, G0B1_DMAMUX_REQ_USART3_TX);
+        if (port) {
+            port->uart_tx_busy = false;
+            port->uart_rx_ready = false;
+            port->uart_rx_len = 0u;
+        }
         G0B1_USART3->CR1 = (1u << 0) | (1u << 2); /* UE | RE (TE enabled only during TX) */
     } else if (mode == FASTCHG_DPDM_MODE_PULSE_1WIRE || mode == FASTCHG_DPDM_MODE_VOOC_SYNC) {
         G0B1_USART3->CR1 &= ~1u;
+        G0B1_DAC1->CR &= ~((1u << 0) | (1u << 16));
         g0b1_gpioa_dpdm_analog();
-        /* TIM3 1 us continuous timebase @ 64 MHz (explicitly clear sticky OPM bit) */
+        /* TIM3 1 us continuous timebase derived from sysclk_hz (explicitly clear sticky OPM bit) */
         G0B1_TIM3->CR1 = 0u;
-        G0B1_TIM3->PSC = 63u;
+        G0B1_TIM3->PSC = g0b1_tim3_1us_psc(port);
         G0B1_TIM3->ARR = 0xFFFFu;
         G0B1_TIM3->EGR = 1u;
         G0B1_TIM3->SR = 0u;
@@ -269,10 +339,38 @@ static fastchg_err_t g0b1_dpdm_set_comp_thresh(void *ctx, uint32_t mv) {
     return FASTCHG_OK;
 }
 
+/* Non-blocking TIM3 One-Pulse Mode ISR: restores QC3.0/3+ continuous baseline on UIF */
+void fastchg_g0b1_tim3_isr(fastchg_g0b1_port_t *port) {
+    if (!port) {
+        return;
+    }
+    if ((G0B1_TIM3->SR & 1u) != 0u) {
+        G0B1_TIM3->SR = 0u;
+        G0B1_TIM3->DIER &= ~1u;
+        G0B1_TIM3->CR1 = 0u; /* Clear sticky OPM bit */
+        if (port->qc_pulse_active) {
+            if (port->qc_pulse_is_dp) {
+                G0B1_DAC1->DHR12R1 = mv_to_dac12(600u, port->vdda_mv);
+            } else {
+                G0B1_DAC1->DHR12R2 = mv_to_dac12(3300u, port->vdda_mv);
+            }
+            port->qc_pulse_active = false;
+        }
+    }
+}
+
 static fastchg_err_t g0b1_dpdm_qc_pulse(void *ctx, bool is_dp, uint16_t pulse_us) {
     fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
     if (!port) {
         return FASTCHG_ERR_INVALID_ARG;
+    }
+    /* Non-blocking reap in case TIM3_IRQHandler is not wired */
+    if (port->qc_pulse_active) {
+        if ((G0B1_TIM3->SR & 1u) != 0u) {
+            fastchg_g0b1_tim3_isr(port);
+        } else {
+            return FASTCHG_ERR_BUSY;
+        }
     }
     G0B1_RCC->APBENR1 |= (1u << 29) | (1u << 1); /* DAC1EN | TIM3EN */
     (void)G0B1_RCC->APBENR1;
@@ -282,34 +380,71 @@ static fastchg_err_t g0b1_dpdm_qc_pulse(void *ctx, bool is_dp, uint16_t pulse_us
     }
     G0B1_DAC1->CR |= (1u << 0) | (1u << 16);
 
-    /* Configure TIM3 One-Pulse Mode for exact hardware pulse width */
+    /* Configure TIM3 One-Pulse Mode (non-blocking: returns immediately, completes in TIM3 ISR) */
     G0B1_TIM3->CR1 &= ~1u;
-    G0B1_TIM3->PSC = 63u; /* 1 us tick @ 64 MHz */
+    G0B1_TIM3->PSC = g0b1_tim3_1us_psc(port);
     G0B1_TIM3->ARR = (pulse_us > 0u) ? pulse_us : 1u;
     G0B1_TIM3->EGR = 1u;  /* Latch PSC/ARR immediately */
     G0B1_TIM3->SR = 0u;   /* Clear UIF set by UG */
+    port->qc_pulse_is_dp = is_dp;
+    port->qc_pulse_active = true;
     if (is_dp) {
         G0B1_DAC1->DHR12R1 = mv_to_dac12(3300u, port->vdda_mv);
     } else {
         G0B1_DAC1->DHR12R2 = mv_to_dac12(600u, port->vdda_mv);
     }
+    G0B1_TIM3->DIER |= 1u;          /* UIE: fire fastchg_g0b1_tim3_isr() on pulse end */
     G0B1_TIM3->CR1 = (1u << 3) | 1u; /* OPM | CEN */
-    {
-        fastchg_err_t rc = FASTCHG_OK;
-#ifndef FASTCHG_STM32G0B1_SIM_MMIO
-        uint32_t guard = ((uint32_t)pulse_us + 1000u) * 16u;
-        while ((G0B1_TIM3->SR & 1u) == 0u && --guard > 0u) {}
-        if (guard == 0u) { rc = FASTCHG_ERR_TIMEOUT; }
-        G0B1_TIM3->SR = 0u;
+#ifdef FASTCHG_STM32G0B1_SIM_MMIO
+    /* Simulation completes OPM immediately */
+    G0B1_TIM3->SR = 1u;
+    fastchg_g0b1_tim3_isr(port);
 #endif
-        G0B1_TIM3->CR1 = 0u; /* Clear sticky OPM bit */
-        /* Restore continuous-mode baseline (D+=0.6V, D-=3.3V) */
-        if (is_dp) {
-            G0B1_DAC1->DHR12R1 = mv_to_dac12(600u, port->vdda_mv);
-        } else {
-            G0B1_DAC1->DHR12R2 = mv_to_dac12(3300u, port->vdda_mv);
+    return FASTCHG_OK;
+}
+
+static void g0b1_usart3_arm_rx_dma(fastchg_g0b1_port_t *port, uint16_t cap) {
+    g0b1_dma_ch_t *ch = &G0B1_DMA1->CH[1]; /* DMA1_Ch2 <- USART3_RX */
+    G0B1_USART3->CR1 &= ~(1u << 2); /* Disable RE while re-arming RX DMA */
+    ch->CCR &= ~1u;
+    G0B1_DMA1->IFCR = (0xFu << 4);
+    G0B1_USART3->ICR = 0x1Fu;       /* Clear PE/FE/NE/ORE/IDLE */
+    G0B1_USART3->RQR = (1u << 3);   /* RXFRQ */
+    ch->CPAR = (uint32_t)(uintptr_t)&G0B1_USART3->RDR;
+    ch->CMAR = (uint32_t)(uintptr_t)port->uart_rx_dma_buf;
+    ch->CNDTR = cap;
+    ch->CCR = (1u << 7) | 1u;
+    G0B1_USART3->CR1 |= (1u << 2) | (port->uart_async_mode ? (1u << 4) : 0u); /* RE (+ IDLEIE if async) */
+}
+
+/* Non-blocking USART3 ISR for async UFCS DMA TX-complete (TC) and RX-frame-end (IDLE) */
+void fastchg_g0b1_usart3_isr(fastchg_g0b1_port_t *port) {
+    uint32_t isr;
+    if (!port) {
+        return;
+    }
+    isr = G0B1_USART3->ISR;
+    if (port->uart_tx_busy && (isr & (1u << 6)) != 0u) { /* TC */
+        G0B1_DMA1->CH[2].CCR &= ~1u;
+        G0B1_USART3->ICR = (1u << 6);
+        G0B1_USART3->CR1 &= ~((1u << 3) | (1u << 6)); /* Disable TE & TCIE */
+        port->uart_tx_busy = false;
+        if (port->uart_async_mode) {
+            port->uart_rx_ready = false;
+            port->uart_rx_len = 0u;
+            g0b1_usart3_arm_rx_dma(port, (uint16_t)sizeof(port->uart_rx_dma_buf));
         }
-        return rc;
+    }
+    else if (((G0B1_USART3->CR1 & (1u << 4)) != 0u) && ((isr & (1u << 4)) != 0u)) { /* IDLE */
+        g0b1_dma_ch_t *ch = &G0B1_DMA1->CH[1];
+        uint16_t cap = (uint16_t)sizeof(port->uart_rx_dma_buf);
+        uint16_t rem;
+        G0B1_USART3->ICR = (1u << 4);
+        G0B1_USART3->CR1 &= ~((1u << 2) | (1u << 4)); /* Disable RE & IDLEIE */
+        ch->CCR &= ~1u;
+        rem = (uint16_t)ch->CNDTR;
+        port->uart_rx_len = (rem <= cap) ? (uint16_t)(cap - rem) : 0u;
+        port->uart_rx_ready = true;
     }
 }
 
@@ -320,16 +455,34 @@ static fastchg_err_t g0b1_dpdm_uart_tx(void *ctx, const uint8_t *buf, uint16_t l
     if (!port || !buf || len == 0u || len > sizeof(port->uart_tx_dma_buf)) {
         return FASTCHG_ERR_INVALID_ARG;
     }
+    if (port->uart_tx_busy) {
+        if ((G0B1_USART3->ISR & (1u << 6)) != 0u) {
+            fastchg_g0b1_usart3_isr(port);
+        } else {
+            return FASTCHG_ERR_BUSY;
+        }
+    }
     memcpy(port->uart_tx_dma_buf, buf, len);
-    /* Half-duplex TX: disable RE to avoid echo into RDR, enable TE */
-    G0B1_USART3->CR1 = (G0B1_USART3->CR1 & ~(1u << 2)) | (1u << 3);
-    G0B1_USART3->ICR = (1u << 6); /* Clear TCCF */
-    ch->CCR &= ~1u;
-    G0B1_DMA1->IFCR = (0xFu << 8); /* Clear Ch3 flags */
-    ch->CPAR = (uint32_t)(uintptr_t)&G0B1_USART3->TDR;
-    ch->CMAR = (uint32_t)(uintptr_t)port->uart_tx_dma_buf;
-    ch->CNDTR = len;
-    ch->CCR = (1u << 4) | (1u << 7) | 1u;
+    {
+        uint32_t irq_state = g0b1_dpdm_irq_save();
+        port->uart_tx_busy = true;
+        /* Half-duplex TX: disable RE/IDLEIE/TCIE, enable TE, clear TCCF, arm DMA, THEN enable TCIE */
+        G0B1_USART3->CR1 = (G0B1_USART3->CR1 & ~((1u << 2) | (1u << 4) | (1u << 6))) | (1u << 3);
+        G0B1_USART3->ICR = (1u << 6); /* Clear TCCF before arming DMA/TCIE */
+        ch->CCR &= ~1u;
+        G0B1_DMA1->IFCR = (0xFu << 8); /* Clear Ch3 flags */
+        ch->CPAR = (uint32_t)(uintptr_t)&G0B1_USART3->TDR;
+        ch->CMAR = (uint32_t)(uintptr_t)port->uart_tx_dma_buf;
+        ch->CNDTR = len;
+        ch->CCR = (1u << 4) | (1u << 7) | 1u;
+        if (port->uart_async_mode) {
+            G0B1_USART3->CR1 |= (1u << 6); /* Enable TCIE only after TCCF cleared & DMA armed */
+        }
+        g0b1_dpdm_irq_restore(irq_state);
+    }
+    if (port->uart_async_mode) {
+        return FASTCHG_OK; /* Zero-wait async DMA TX */
+    }
 #ifndef FASTCHG_STM32G0B1_SIM_MMIO
     {
         uint32_t guard = G0B1_POLL_GUARD_MAX;
@@ -339,7 +492,10 @@ static fastchg_err_t g0b1_dpdm_uart_tx(void *ctx, const uint8_t *buf, uint16_t l
         }
         ch->CCR &= ~1u;
         G0B1_USART3->CR1 &= ~(1u << 3); /* Disable TE; enable RE in uart_rx after DMA arm */
+        port->uart_tx_busy = false;
     }
+#else
+    port->uart_tx_busy = false;
 #endif
     return rc;
 }
@@ -352,24 +508,30 @@ static fastchg_err_t g0b1_dpdm_uart_rx(void *ctx, uint8_t *buf, uint16_t max_len
         return FASTCHG_ERR_INVALID_ARG;
     }
     cap = (max_len > sizeof(port->uart_rx_dma_buf)) ? (uint16_t)sizeof(port->uart_rx_dma_buf) : max_len;
-    G0B1_USART3->CR1 &= ~(1u << 2); /* Disable RE while re-arming RX DMA */
-    ch->CCR &= ~1u;
-    G0B1_DMA1->IFCR = (0xFu << 4); /* Clear Ch2 flags */
-    /* Clear PE/FE/NE/ORE/IDLE flags and flush stale RDR before arming RX DMA (RM0444 §29.8.9) */
-    G0B1_USART3->ICR = 0x1Fu;
-    G0B1_USART3->RQR = (1u << 3); /* RXFRQ */
-    ch->CPAR = (uint32_t)(uintptr_t)&G0B1_USART3->RDR;
-    ch->CMAR = (uint32_t)(uintptr_t)port->uart_rx_dma_buf;
-    ch->CNDTR = cap;
-    ch->CCR = (1u << 7) | 1u;
-    G0B1_USART3->CR1 |= (1u << 2); /* Enable RE only after RX DMA is armed */
+    if (port->uart_async_mode) {
+        /* Zero-wait async RX: consume frame latched by fastchg_g0b1_usart3_isr() */
+        if (!port->uart_rx_ready) {
+            *out_len = 0u;
+            return FASTCHG_ERR_BUSY;
+        }
+        got = (port->uart_rx_len > cap) ? cap : port->uart_rx_len;
+        if (got > 0u) {
+            memcpy(buf, port->uart_rx_dma_buf, got);
+        }
+        *out_len = got;
+        port->uart_rx_ready = false;
+        port->uart_rx_len = 0u;
+        return FASTCHG_OK;
+    }
+    g0b1_usart3_arm_rx_dma(port, cap);
 #ifndef FASTCHG_STM32G0B1_SIM_MMIO
     {
         bool tim2_en = ((G0B1_TIM2->CR1 & 1u) != 0u);
         uint32_t t0 = G0B1_TIM2->CNT;
+        uint32_t to_ms = (port->uart_rx_timeout_ms > 0u) ? port->uart_rx_timeout_ms : 5u;
         uint32_t guard = G0B1_POLL_GUARD_MAX;
         while ((G0B1_USART3->ISR & (1u << 4)) == 0u &&
-               (!tim2_en || (G0B1_TIM2->CNT - t0) < 20u) && --guard > 0u) {}
+               (!tim2_en || (G0B1_TIM2->CNT - t0) < to_ms) && --guard > 0u) {}
     }
 #endif
     G0B1_USART3->CR1 &= ~(1u << 2); /* Disable RE after RX window */
@@ -384,37 +546,123 @@ static fastchg_err_t g0b1_dpdm_uart_rx(void *ctx, uint8_t *buf, uint16_t max_len
 
 static fastchg_err_t g0b1_dpdm_onewire(void *ctx, const uint8_t *tx, uint16_t tx_len,
                                        uint8_t *rx, uint16_t max_rx, uint16_t *out_rx, uint16_t ui_us) {
-    (void)ctx;
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
     if (!tx || !rx || !out_rx || ui_us == 0u) {
         return FASTCHG_ERR_INVALID_ARG;
     }
+    if (port && port->onewire_cb) {
+        return port->onewire_cb(port->board_ctx, tx, tx_len, rx, max_rx, out_rx, ui_us);
+    }
 #ifndef FASTCHG_STM32G0B1_SIM_MMIO
-    (void)tx_len; (void)max_rx; *out_rx = 0u;
-    return FASTCHG_ERR_NO_SUPPORT; /* Board-specific TIM3-DMA 1-Wire bit-banging hook required */
+    {
+        /* Bare-metal PA5 (D-) open-drain 1-Wire timed by TIM3 1 us hardware counter */
+        uint16_t i;
+        uint8_t bit;
+        G0B1_RCC->IOPENR  |= (1u << 0); /* GPIOA */
+        G0B1_RCC->APBENR1 |= (1u << 1); /* TIM3 */
+        (void)G0B1_RCC->APBENR1;
+        g0b1_tim3_cancel_qc_pulse(port);
+        G0B1_TIM3->PSC = g0b1_tim3_1us_psc(port);
+        G0B1_TIM3->ARR = 0xFFFFu;
+        G0B1_TIM3->EGR = 1u;
+        G0B1_TIM3->SR = 0u;
+        G0B1_TIM3->CR1 = 1u;
+        /* PA5 open-drain GPIO output (idle high via pull-up) */
+        G0B1_GPIOA->BSRR = (1u << 5);
+        G0B1_GPIOA->OTYPER |= (1u << 5);
+        G0B1_GPIOA->MODER = (G0B1_GPIOA->MODER & ~(3u << 10)) | (1u << 10);
+        for (i = 0u; i < tx_len; ++i) {
+            uint8_t b = tx[i];
+            for (bit = 0u; bit < 8u; ++bit) {
+                if (((b >> bit) & 1u) != 0u) {
+                    G0B1_GPIOA->BSRR = (1u << 5);
+                } else {
+                    G0B1_GPIOA->BSRR = (1u << (5u + 16u));
+                }
+                g0b1_tim3_delay_us(ui_us);
+            }
+        }
+        /* Release PA5 high (open-drain) and sample response bytes at mid-bit */
+        G0B1_GPIOA->BSRR = (1u << 5);
+        for (i = 0u; i < max_rx; ++i) {
+            uint8_t val = 0u;
+            for (bit = 0u; bit < 8u; ++bit) {
+                g0b1_tim3_delay_us((uint16_t)(ui_us / 2u));
+                if ((G0B1_GPIOA->IDR & (1u << 5)) != 0u) {
+                    val |= (uint8_t)(1u << bit);
+                }
+                g0b1_tim3_delay_us((uint16_t)(ui_us - (ui_us / 2u)));
+            }
+            rx[i] = val;
+        }
+        *out_rx = max_rx;
+        g0b1_gpioa_dpdm_analog();
+        return FASTCHG_OK;
+    }
 #else
-    uint16_t i;
-    G0B1_TIM3->PSC = 63u;
-    G0B1_TIM3->ARR = ui_us;
-    G0B1_TIM3->EGR = 1u;
-    for (i = 0; i < tx_len; ++i) {
-        G0B1_TIM3->CCR1 = (uint32_t)tx[i];
+    {
+        uint16_t i;
+        G0B1_TIM3->PSC = g0b1_tim3_1us_psc(port);
+        G0B1_TIM3->ARR = ui_us;
+        G0B1_TIM3->EGR = 1u;
+        for (i = 0u; i < tx_len; ++i) {
+            G0B1_TIM3->CCR1 = (uint32_t)tx[i];
+        }
+        *out_rx = (max_rx > 0u) ? 1u : 0u;
+        if (max_rx > 0u) {
+            rx[0] = (uint8_t)((G0B1_COMP->CSR1 >> 30) & 1u);
+        }
+        return FASTCHG_OK;
     }
-    *out_rx = (max_rx > 0u) ? 1u : 0u;
-    if (max_rx > 0u) {
-        rx[0] = (uint8_t)((G0B1_COMP->CSR1 >> 30) & 1u);
-    }
-    return FASTCHG_OK;
 #endif
 }
 
 static fastchg_err_t g0b1_dpdm_vooc_xfer(void *ctx, uint16_t tx_word, uint8_t bits, uint16_t *rx_word) {
-    (void)ctx;
-    if (!rx_word || bits == 0u) {
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (!rx_word || bits == 0u || bits > 16u) {
         return FASTCHG_ERR_INVALID_ARG;
     }
+    if (port && port->vooc_cb) {
+        return port->vooc_cb(port->board_ctx, tx_word, bits, rx_word);
+    }
 #ifndef FASTCHG_STM32G0B1_SIM_MMIO
-    (void)tx_word; *rx_word = 0u;
-    return FASTCHG_ERR_NO_SUPPORT; /* Board-specific VOOC synchronous D+/D- bit-bang hook required */
+    {
+        /* Bare-metal synchronous 2-wire transfer: PA4 (D+ CLK) + PA5 (D- DATA), 100 us half-bit */
+        uint8_t i;
+        uint16_t rx = 0u;
+        G0B1_RCC->IOPENR  |= (1u << 0); /* GPIOA */
+        G0B1_RCC->APBENR1 |= (1u << 1); /* TIM3 */
+        (void)G0B1_RCC->APBENR1;
+        g0b1_tim3_cancel_qc_pulse(port);
+        G0B1_TIM3->PSC = g0b1_tim3_1us_psc(port);
+        G0B1_TIM3->ARR = 0xFFFFu;
+        G0B1_TIM3->EGR = 1u;
+        G0B1_TIM3->SR = 0u;
+        G0B1_TIM3->CR1 = 1u;
+        /* PA4 push-pull CLK, PA5 open-drain DATA */
+        G0B1_GPIOA->BSRR = (1u << 4) | (1u << 5);
+        G0B1_GPIOA->OTYPER = (G0B1_GPIOA->OTYPER & ~(1u << 4)) | (1u << 5);
+        G0B1_GPIOA->MODER = (G0B1_GPIOA->MODER & ~G0B1_GPIOA_DPDM_MODER_MASK) | (1u << 8) | (1u << 10);
+        for (i = 0u; i < bits; ++i) {
+            uint8_t shift = (uint8_t)(bits - 1u - i);
+            G0B1_GPIOA->BSRR = (1u << (4u + 16u)); /* CLK low */
+            if (((tx_word >> shift) & 1u) != 0u) {
+                G0B1_GPIOA->BSRR = (1u << 5);
+            } else {
+                G0B1_GPIOA->BSRR = (1u << (5u + 16u));
+            }
+            g0b1_tim3_delay_us(100u);
+            G0B1_GPIOA->BSRR = (1u << 4); /* CLK high -> sample DATA */
+            g0b1_tim3_delay_us(50u);
+            if ((G0B1_GPIOA->IDR & (1u << 5)) != 0u) {
+                rx |= (uint16_t)(1u << shift);
+            }
+            g0b1_tim3_delay_us(50u);
+        }
+        *rx_word = rx;
+        g0b1_gpioa_dpdm_analog();
+        return FASTCHG_OK;
+    }
 #else
     G0B1_TIM3->CCR1 = tx_word;
     *rx_word = (uint16_t)(G0B1_TIM3->CCR2 & 0xFFFFu);
@@ -423,7 +671,20 @@ static fastchg_err_t g0b1_dpdm_vooc_xfer(void *ctx, uint16_t tx_word, uint8_t bi
 }
 
 static bool g0b1_usb_sof_detected(void *ctx) {
-    (void)ctx;
+    fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
+    if (port && port->usb_sof_cb) {
+        return port->usb_sof_cb(port->board_ctx);
+    }
+    /* Check STM32G0B1 USB_DRD_FS SOF flag / advancing frame number when USB clock is enabled */
+    if ((G0B1_RCC->APBENR1 & (1u << 13)) != 0u) {
+        uint16_t fn = (uint16_t)(G0B1_USB->FNR & 0x07FFu);
+        bool sof = ((G0B1_USB->ISTR & (1u << 9)) != 0u);
+        if (port && fn != port->last_usb_fn) {
+            port->last_usb_fn = fn;
+            sof = true;
+        }
+        return sof;
+    }
     return false;
 }
 
@@ -471,7 +732,7 @@ void fastchg_g0b1_bind_time(fastchg_g0b1_port_t *port, fastchg_time_ops_t *out_t
     }
     G0B1_RCC->APBENR1 |= (1u << 0); /* TIM2EN */
     (void)G0B1_RCC->APBENR1;
-    G0B1_TIM2->PSC = 63999u;        /* 1 kHz = 1 ms tick @ 64 MHz (full 32-bit unsigned ms wrap) */
+    G0B1_TIM2->PSC = g0b1_tim2_1ms_psc(port); /* 1 kHz = 1 ms tick derived from sysclk_hz */
     G0B1_TIM2->ARR = 0xFFFFFFFFu;
     G0B1_TIM2->EGR = 1u;            /* Latch PSC immediately */
     G0B1_TIM2->SR = 0u;

@@ -1015,6 +1015,120 @@ static void test_round15_regressions(void) {
           "R15: swap_in_progress remains active during PE_PRS_SRC_OFF bleed window");
 }
 
+/* ============================================================================
+ * 17. STM32G0B1 Hardware Port Upgrades (UCPD2, Configurable SysClk, USB SOF, Async UART)
+ * ============================================================================ */
+static void test_g0b1_port_upgrades(void) {
+    fastchg_g0b1_port_t port2;
+    fastchg_ucpd_hal_t ucpd2_hal;
+    fastchg_dpdm_hal_t dpdm_hal;
+    fastchg_mux_ops_t mux_ops;
+    fastchg_time_ops_t time_ops;
+    uint8_t rx_buf[16];
+    uint16_t rx_len = 0u;
+    const uint8_t tx_sample[4] = { 0xAAu, 0x01u, 0x02u, 0x55u };
+
+    memset(&port2, 0, sizeof(port2));
+    memset(&g_fastchg_g0b1_mmio, 0, sizeof(g_fastchg_g0b1_mmio));
+
+    /* 17a. Multi-instance UCPD2 binding (PD0/PD2, DMA1 Ch6/Ch7, DMAMUX 60/61, SYSCFG bit 10) */
+    fastchg_g0b1_bind_ucpd_ex(&port2, 2u, 5u, 6u, NULL, NULL, &ucpd2_hal);
+    CHECK(ucpd2_hal.init(ucpd2_hal.ctx) == FASTCHG_OK &&
+          (G0B1_UCPD2->CFG1 & G0B1_UCPD_CFG1_UCPDEN) != 0u &&
+          (G0B1_UCPD1->CFG1 & G0B1_UCPD_CFG1_UCPDEN) == 0u &&
+          G0B1_DMAMUX1->CCR[5] == G0B1_DMAMUX_REQ_UCPD2_RX &&
+          G0B1_DMAMUX1->CCR[6] == G0B1_DMAMUX_REQ_UCPD2_TX &&
+          (G0B1_SYSCFG->CFGR1 & G0B1_SYSCFG_CFGR1_UCPD2_STROBE) != 0u,
+          "Port: UCPD2 multi-instance init isolates UCPD2/DMA1_Ch6-7/DMAMUX 60-61 from UCPD1");
+
+    /* 17b. Configurable sysclk_hz (48 MHz) derives exact BRR=417, TIM3 PSC=47, TIM2 PSC=47999 */
+    fastchg_g0b1_set_sysclk(&port2, 48000000u);
+    fastchg_g0b1_bind_dpdm(&port2, 3300u, &dpdm_hal, &mux_ops);
+    fastchg_g0b1_bind_time(&port2, &time_ops);
+    CHECK(G0B1_TIM2->PSC == 47999u, "Port: TIM2 1ms PSC derived from 48 MHz sysclk_hz");
+    CHECK(dpdm_hal.set_mode(dpdm_hal.ctx, FASTCHG_DPDM_MODE_UFCS_UART) == FASTCHG_OK &&
+          G0B1_USART3->BRR == 417u,
+          "Port: USART3 115200 BRR (417) derived from 48 MHz sysclk_hz");
+    CHECK(dpdm_hal.set_mode(dpdm_hal.ctx, FASTCHG_DPDM_MODE_PULSE_1WIRE) == FASTCHG_OK &&
+          G0B1_TIM3->PSC == 47u,
+          "Port: TIM3 1us PSC (47) derived from 48 MHz sysclk_hz");
+
+    /* 17c. USB_DRD_FS hardware SOF detection */
+    CHECK(dpdm_hal.usb_sof_detected(dpdm_hal.ctx) == false, "Port: USB SOF false when USB clock off");
+    G0B1_RCC->APBENR1 |= (1u << 13);
+    G0B1_USB->ISTR |= (1u << 9);
+    CHECK(dpdm_hal.usb_sof_detected(dpdm_hal.ctx) == true, "Port: USB_DRD_FS SOF flag detected");
+
+    /* 17d. Non-blocking async USART3 DMA+IDLE ISR path */
+    CHECK(dpdm_hal.set_mode(dpdm_hal.ctx, FASTCHG_DPDM_MODE_UFCS_UART) == FASTCHG_OK,
+          "Port: Re-enter UFCS UART mode");
+    port2.uart_async_mode = true;
+    CHECK(dpdm_hal.uart_tx(dpdm_hal.ctx, tx_sample, 4u) == FASTCHG_OK && port2.uart_tx_busy == true,
+          "Port: Async USART3 TX arms DMA and returns immediately");
+    G0B1_USART3->ISR = (1u << 6); /* TC */
+    fastchg_g0b1_usart3_isr(&port2);
+    CHECK(port2.uart_tx_busy == false, "Port: USART3 TC ISR clears uart_tx_busy and arms RX DMA");
+    memcpy(port2.uart_rx_dma_buf, tx_sample, 4u);
+    G0B1_DMA1->CH[1].CNDTR = (uint32_t)(sizeof(port2.uart_rx_dma_buf) - 4u);
+    G0B1_USART3->ISR = (1u << 4); /* IDLE */
+    fastchg_g0b1_usart3_isr(&port2);
+    CHECK(dpdm_hal.uart_rx(dpdm_hal.ctx, rx_buf, sizeof(rx_buf), &rx_len) == FASTCHG_OK &&
+          rx_len == 4u && memcmp(rx_buf, tx_sample, 4u) == 0,
+          "Port: Async USART3 IDLE ISR delivers latched RX frame with zero wait");
+}
+
+/* 18. PRL TX livelock guard: PHY reporting BUSY forever must still retry-limit & time out */
+
+static int g_busy_tx_calls = 0;
+static int g_busy_timeout_evts = 0;
+
+static fastchg_err_t busy_first_ok_tx(void *ctx, fastchg_sop_t sop, const uint8_t *buf, uint16_t len) {
+    (void)ctx; (void)sop; (void)buf; (void)len;
+    g_busy_tx_calls++;
+    return (g_busy_tx_calls == 1) ? FASTCHG_OK : FASTCHG_ERR_BUSY;
+}
+
+static void busy_timeout_evt(void *owner, fastchg_err_t status, bool hard_reset) {
+    (void)owner; (void)hard_reset;
+    if (status == FASTCHG_ERR_TIMEOUT) { g_busy_timeout_evts++; }
+}
+
+static void test_prl_busy_livelock_guard(void) {
+    pd_prl_t prl;
+    fastchg_ucpd_hal_t ucpd;
+    uint32_t t;
+    uint8_t wraps;
+
+    memset(&ucpd, 0, sizeof(ucpd));
+    ucpd.tx_packet = busy_first_ok_tx;
+    g_busy_tx_calls = 0;
+    g_busy_timeout_evts = 0;
+
+    pd_prl_init(&prl, &ucpd, NULL, NULL, busy_timeout_evt, NULL);
+    pd_prl_set_roles(&prl, FASTCHG_ROLE_SOURCE, FASTCHG_DATA_DFP, PD_SPEC_REV_3_X);
+
+    CHECK(pd_prl_send_ctrl(&prl, FASTCHG_SOP, PD_CTRL_ACCEPT) == FASTCHG_OK,
+          "R16: first TX accepted and awaiting GoodCRC");
+    CHECK(prl.tx_in_flight && prl.waiting_goodcrc, "R16: PRL tracks in-flight TX");
+
+    /* PHY stays BUSY for 3 s of 1 ms ticks: must not livelock */
+    for (t = 1u; t <= 3000u; ++t) {
+        pd_prl_tick(&prl, t);
+    }
+    CHECK(g_busy_timeout_evts == 1, "R16: persistent PHY BUSY still converges to one TX timeout");
+    CHECK(!prl.waiting_goodcrc && !prl.tx_in_flight, "R16: PRL clears in-flight/waiting state on timeout");
+    CHECK(prl.tx_retry_cnt == prl.tx_max_retries, "R16: retry budget fully consumed, no runaway retries");
+    CHECK(g_busy_tx_calls <= (int)(prl.tx_max_retries + 1u),
+          "R16: bounded PHY retry attempts (no unbounded re-send storm)");
+
+    /* Wrapped 32-bit timestamps must not resurrect the timed-out exchange */
+    wraps = 0u;
+    for (t = 0xFFFFFF00u; wraps == 0u; ++t) {
+        pd_prl_tick(&prl, t);
+        if (t == 0u) { wraps = 1u; }
+    }
+    CHECK(g_busy_timeout_evts == 1, "R16: TX timeout not re-fired across uint32_t wrap");
+}
 int main(void) {
     test_timestamp_wraparound();
     test_g0b1_mmio_and_isr();
@@ -1032,6 +1146,8 @@ int main(void) {
     test_round13_regressions();
     test_round14_regressions();
     test_round15_regressions();
+    test_g0b1_port_upgrades();
+    test_prl_busy_livelock_guard();
 
     printf("==============================================\n");
     printf("libfastchg-g0 Extended Coverage Suite: %d PASSED, %d FAILED\n", g_pass, g_fail);

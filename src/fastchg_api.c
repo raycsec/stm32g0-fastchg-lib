@@ -615,7 +615,8 @@ fastchg_err_t fastchg_api_pd_bist_carrier(fastchg_ctx_t *ctx, bool enable) {
         ctx->pe.prl.waiting_goodcrc = false;
     }
     if (ctx->pe.prl.ucpd && ctx->pe.prl.ucpd->set_bist_carrier) {
-        (void)ctx->pe.prl.ucpd->set_bist_carrier(ctx->pe.prl.ucpd->ctx, enable);
+        err = ctx->pe.prl.ucpd->set_bist_carrier(ctx->pe.prl.ucpd->ctx, enable);
+        if (err != FASTCHG_OK) { return err; }
     }
     ctx->pe.bist_active = enable;
     ctx->pe.bist_ts_ms = api_now_ms(ctx);

@@ -1410,11 +1410,13 @@ void pd_pe_tick(pd_pe_t *pe, uint32_t now_ms) {
     /* Drain any deferred back-to-back TX once PRL is idle */
     if (pe->deferred_tx_flags != 0u && !pe->prl.tx_in_flight && pe->prl.chunk_state == PRL_CHUNK_IDLE) {
         if ((pe->deferred_tx_flags & PE_DEFER_DATA_RESET_COMPLETE) != 0u) {
-            pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_DATA_RESET_COMPLETE);
-            (void)pd_prl_send_ctrl(&pe->prl, FASTCHG_SOP, PD_CTRL_DATA_RESET_COMPLETE);
+            if (pd_prl_send_ctrl(&pe->prl, FASTCHG_SOP, PD_CTRL_DATA_RESET_COMPLETE) != FASTCHG_ERR_BUSY) {
+                pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_DATA_RESET_COMPLETE);
+            }
         } else if ((pe->deferred_tx_flags & (PE_DEFER_VCONN_PS_RDY | PE_DEFER_PR_SWAP_PS_RDY)) != 0u) {
-            pe->deferred_tx_flags &= (uint8_t)(~(PE_DEFER_VCONN_PS_RDY | PE_DEFER_PR_SWAP_PS_RDY));
-            (void)pd_prl_send_ctrl(&pe->prl, FASTCHG_SOP, PD_CTRL_PS_RDY);
+            if (pd_prl_send_ctrl(&pe->prl, FASTCHG_SOP, PD_CTRL_PS_RDY) != FASTCHG_ERR_BUSY) {
+                pe->deferred_tx_flags &= (uint8_t)(~(PE_DEFER_VCONN_PS_RDY | PE_DEFER_PR_SWAP_PS_RDY));
+            }
         }
 #if FASTCHG_ENABLE_PD_SOURCE
         else if ((pe->deferred_tx_flags & PE_DEFER_SRC_CAPS) != 0u) {
@@ -1424,17 +1426,24 @@ void pd_pe_tick(pd_pe_t *pe, uint32_t now_ms) {
 #if FASTCHG_ENABLE_PD_EPR
         else if ((pe->deferred_tx_flags & PE_DEFER_EPR_ENTER_OK) != 0u) {
             uint32_t ok = ((uint32_t)PD_EPRM_ACTION_ENTER_OK << 24);
-            pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_EPR_ENTER_OK);
-            if (pe->prl.prole == FASTCHG_ROLE_SOURCE &&
-                pd_prl_send_data(&pe->prl, FASTCHG_SOP, PD_DATA_EPR_MODE, &ok, 1u) == FASTCHG_OK) {
-                pe->flags |= PE_FLAG_EPR;
-                pe->epr_hb_ts_ms = now_ms;
-                pe->deferred_tx_flags |= PE_DEFER_EPR_SRC_CAPS;
+            if (pe->prl.prole != FASTCHG_ROLE_SOURCE) {
+                pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_EPR_ENTER_OK);
+            } else {
+                fastchg_err_t rc = pd_prl_send_data(&pe->prl, FASTCHG_SOP, PD_DATA_EPR_MODE, &ok, 1u);
+                if (rc != FASTCHG_ERR_BUSY) {
+                    pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_EPR_ENTER_OK);
+                    if (rc == FASTCHG_OK) {
+                        pe->flags |= PE_FLAG_EPR;
+                        pe->epr_hb_ts_ms = now_ms;
+                        pe->deferred_tx_flags |= PE_DEFER_EPR_SRC_CAPS;
+                    }
+                }
             }
         } else if ((pe->deferred_tx_flags & PE_DEFER_EPR_SRC_CAPS) != 0u) {
-            pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_EPR_SRC_CAPS);
-            if (pe->prl.prole == FASTCHG_ROLE_SOURCE && (pe->flags & PE_FLAG_EPR) != 0u) {
-                (void)pd_pe_source_broadcast_epr_caps(pe, pe->deferred_epr_budget_mw);
+            if (pe->prl.prole != FASTCHG_ROLE_SOURCE || (pe->flags & PE_FLAG_EPR) == 0u) {
+                pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_EPR_SRC_CAPS);
+            } else if (pd_pe_source_broadcast_epr_caps(pe, pe->deferred_epr_budget_mw) != FASTCHG_ERR_BUSY) {
+                pe->deferred_tx_flags &= (uint8_t)(~PE_DEFER_EPR_SRC_CAPS);
             }
         }
 #endif

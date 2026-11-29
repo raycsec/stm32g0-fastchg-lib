@@ -1017,10 +1017,11 @@ void dpdm_tick(dpdm_engine_t *eng, uint32_t now_ms) {
             if (eng->ov.qc.continuous && eng->ov.qc.pulses_pending != 0 && (now_ms - eng->ov.qc.last_pulse_ms) >= QC_PULSE_GAP_MS) {
                 uint16_t step = eng->ov.qc.is_qc3_plus ? 20u : 200u;
                 bool inc = (eng->ov.qc.pulses_pending > 0);
-                if (eng->hw->qc_pulse) { (void)eng->hw->qc_pulse(eng->hw->ctx, inc, 1000u); }
-                if (inc) { eng->ov.qc.pulses_pending--; eng->current_mv = (uint16_t)(eng->current_mv + step); }
-                else { eng->ov.qc.pulses_pending++; if (eng->current_mv > step) { eng->current_mv = (uint16_t)(eng->current_mv - step); } }
-                eng->ov.qc.last_pulse_ms = now_ms;
+                if (!eng->hw->qc_pulse || eng->hw->qc_pulse(eng->hw->ctx, inc, 1000u) == FASTCHG_OK) {
+                    if (inc) { eng->ov.qc.pulses_pending--; eng->current_mv = (uint16_t)(eng->current_mv + step); }
+                    else { eng->ov.qc.pulses_pending++; if (eng->current_mv > step) { eng->current_mv = (uint16_t)(eng->current_mv - step); } }
+                    eng->ov.qc.last_pulse_ms = now_ms;
+                }
             }
             break;
 #endif

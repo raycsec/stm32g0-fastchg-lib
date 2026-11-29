@@ -144,6 +144,19 @@ typedef struct {
     volatile uint32_t BRR;
 } g0b1_gpio_t;
 
+/* USB_DRD_FS (RM0444 §35.6, base 0x40005C00) */
+typedef struct {
+    volatile uint32_t CHEPR[8];
+    volatile uint32_t RESERVED0[8];
+    volatile uint32_t CNTR;
+    volatile uint32_t ISTR;
+    volatile uint32_t FNR;
+    volatile uint32_t DADDR;
+    volatile uint32_t RESERVED1;
+    volatile uint32_t LPMCSR;
+    volatile uint32_t BCDR;
+} g0b1_usb_t;
+
 typedef struct {
     volatile uint32_t CFGR1;
     volatile uint32_t RESERVED0[5];
@@ -175,14 +188,16 @@ typedef struct {
     volatile uint32_t CCIPR;
 } g0b1_rcc_t;
 
-/* RM0444 Verified DMAMUX1 Request IDs */
+/* RM0444 Verified DMAMUX1 Request IDs (Table 60) */
 #define G0B1_DMAMUX_REQ_ADC1        5u
 #define G0B1_DMAMUX_REQ_USART3_RX   54u
 #define G0B1_DMAMUX_REQ_USART3_TX   55u
 #define G0B1_DMAMUX_REQ_UCPD1_RX    58u
 #define G0B1_DMAMUX_REQ_UCPD1_TX    59u
+#define G0B1_DMAMUX_REQ_UCPD2_RX    60u
+#define G0B1_DMAMUX_REQ_UCPD2_TX    61u
 
-/* UCPD1 Key Bitfields (RM0444 §36.7) */
+/* UCPD1/UCPD2 Key Bitfields (RM0444 §36.7) */
 #define G0B1_UCPD_CFG1_UCPDEN       (1u << 31)
 #define G0B1_UCPD_CFG1_RXDMAEN      (1u << 30)
 #define G0B1_UCPD_CFG1_TXDMAEN      (1u << 29)
@@ -209,8 +224,9 @@ typedef struct {
 #define G0B1_UCPD_ORDSET_SOP2       0x000360D8u
 #define G0B1_UCPD_ORDSET_CABLE_RST  0x00031F07u
 
-/* SYSCFG_CFGR1 dead-battery strobe */
+/* SYSCFG_CFGR1 dead-battery strobes (RM0444 §10.1.1) */
 #define G0B1_SYSCFG_CFGR1_UCPD1_STROBE (1u << 9)
+#define G0B1_SYSCFG_CFGR1_UCPD2_STROBE (1u << 10)
 
 /* CRC_CR bitfields */
 #define G0B1_CRC_CR_RESET           (1u << 0)
@@ -223,6 +239,7 @@ typedef struct {
 #ifdef FASTCHG_STM32G0B1_SIM_MMIO
 typedef struct {
     g0b1_ucpd_t ucpd1;
+    g0b1_ucpd_t ucpd2;
     g0b1_crc_t crc;
     g0b1_dma_t dma1;
     g0b1_dmamux_t dmamux1;
@@ -230,11 +247,13 @@ typedef struct {
     g0b1_comp_t comp;
     g0b1_adc_t adc1;
     g0b1_usart_t usart3;
+    g0b1_usb_t usb;
     g0b1_tim_t tim1;
     g0b1_tim_t tim2;
     g0b1_tim_t tim3;
     g0b1_gpio_t gpioa;
     g0b1_gpio_t gpiob;
+    g0b1_gpio_t gpiod;
     g0b1_syscfg_t syscfg;
     g0b1_rcc_t rcc;
 } g0b1_sim_mmio_t;
@@ -242,6 +261,7 @@ typedef struct {
 extern g0b1_sim_mmio_t g_fastchg_g0b1_mmio;
 
 #define G0B1_UCPD1   (&g_fastchg_g0b1_mmio.ucpd1)
+#define G0B1_UCPD2   (&g_fastchg_g0b1_mmio.ucpd2)
 #define G0B1_CRC     (&g_fastchg_g0b1_mmio.crc)
 #define G0B1_DMA1    (&g_fastchg_g0b1_mmio.dma1)
 #define G0B1_DMAMUX1 (&g_fastchg_g0b1_mmio.dmamux1)
@@ -249,19 +269,23 @@ extern g0b1_sim_mmio_t g_fastchg_g0b1_mmio;
 #define G0B1_COMP    (&g_fastchg_g0b1_mmio.comp)
 #define G0B1_ADC1    (&g_fastchg_g0b1_mmio.adc1)
 #define G0B1_USART3  (&g_fastchg_g0b1_mmio.usart3)
+#define G0B1_USB     (&g_fastchg_g0b1_mmio.usb)
 #define G0B1_TIM1    (&g_fastchg_g0b1_mmio.tim1)
 #define G0B1_TIM2    (&g_fastchg_g0b1_mmio.tim2)
 #define G0B1_TIM3    (&g_fastchg_g0b1_mmio.tim3)
 #define G0B1_GPIOA   (&g_fastchg_g0b1_mmio.gpioa)
 #define G0B1_GPIOB   (&g_fastchg_g0b1_mmio.gpiob)
+#define G0B1_GPIOD   (&g_fastchg_g0b1_mmio.gpiod)
 #define G0B1_SYSCFG  (&g_fastchg_g0b1_mmio.syscfg)
 #define G0B1_RCC     (&g_fastchg_g0b1_mmio.rcc)
 #else
 #define G0B1_TIM2    ((g0b1_tim_t *)0x40000000UL)
 #define G0B1_TIM3    ((g0b1_tim_t *)0x40000400UL)
 #define G0B1_USART3  ((g0b1_usart_t *)0x40004800UL)
+#define G0B1_USB     ((g0b1_usb_t *)0x40005C00UL)
 #define G0B1_DAC1    ((g0b1_dac_t *)0x40007400UL)
 #define G0B1_UCPD1   ((g0b1_ucpd_t *)0x4000A000UL)
+#define G0B1_UCPD2   ((g0b1_ucpd_t *)0x4000A400UL)
 #define G0B1_SYSCFG  ((g0b1_syscfg_t *)0x40010000UL)
 #define G0B1_COMP    ((g0b1_comp_t *)0x40010200UL)
 #define G0B1_ADC1    ((g0b1_adc_t *)0x40012400UL)
@@ -272,6 +296,7 @@ extern g0b1_sim_mmio_t g_fastchg_g0b1_mmio;
 #define G0B1_CRC     ((g0b1_crc_t *)0x40023000UL)
 #define G0B1_GPIOA   ((g0b1_gpio_t *)0x50000000UL)
 #define G0B1_GPIOB   ((g0b1_gpio_t *)0x50000400UL)
+#define G0B1_GPIOD   ((g0b1_gpio_t *)0x50000C00UL)
 #endif
 
 #endif

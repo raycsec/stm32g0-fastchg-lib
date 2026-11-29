@@ -332,6 +332,11 @@ fastchg_err_t pd_prl_send_cable_reset(pd_prl_t *prl) {
 void pd_prl_on_phy_tx_done(pd_prl_t *prl, fastchg_err_t err) {
     if (!prl) { return; }
     if (err != FASTCHG_OK) {
+        /* USB PD §6.7.1.1: retry bus collision (TXMSGDISC/TXMSGABT -> FASTCHG_ERR_BUSY) before failing */
+        if (err == FASTCHG_ERR_BUSY && prl->waiting_goodcrc && prl->tx_retry_cnt < prl->tx_max_retries) {
+            prl->tx_deadline_ms = prl_now(prl);
+            return;
+        }
         prl->tx_in_flight = false;
         prl->waiting_goodcrc = false;
         prl_reset_chunk(prl);
@@ -531,12 +536,18 @@ void pd_prl_tick(pd_prl_t *prl, uint32_t now_ms) {
     if (!prl) { return; }
     if (prl->waiting_goodcrc && (int32_t)(now_ms - prl->tx_deadline_ms) >= 0) {
         if (prl->tx_retry_cnt < prl->tx_max_retries) {
-            prl->tx_retry_cnt++;
-            prl->stat_tx_retry++;
-            prl->tx_deadline_ms = now_ms + PD_T_RECEIVE_MS;
+            fastchg_err_t tx_rc = FASTCHG_OK;
             if (prl->ucpd && prl->ucpd->tx_packet) {
-                (void)prl->ucpd->tx_packet(prl->ucpd->ctx, prl->tx_last_sop,
-                                           prl->tx_raw_buf, prl->tx_last_len);
+                tx_rc = prl->ucpd->tx_packet(prl->ucpd->ctx, prl->tx_last_sop,
+                                             prl->tx_raw_buf, prl->tx_last_len);
+            }
+            /* Always consume one retry slot and advance the deadline, even when the
+               PHY reports BUSY (channel still occupied): otherwise a persistently busy
+               TX would neither retry-limit nor time out and the PRL would livelock. */
+            prl->tx_retry_cnt++;
+            prl->tx_deadline_ms = now_ms + PD_T_RECEIVE_MS;
+            if (tx_rc != FASTCHG_ERR_BUSY) {
+                prl->stat_tx_retry++;
             }
         } else {
             prl->tx_in_flight = false;
@@ -547,11 +558,13 @@ void pd_prl_tick(pd_prl_t *prl, uint32_t now_ms) {
     }
     if (!prl->tx_in_flight && prl->chunk_state != PRL_CHUNK_IDLE) {
         if (prl->chunk_tx_pending) {
-            prl->chunk_tx_pending = false;
-            (void)prl_send_ext_chunk(prl, prl->chunk_tx_pending_num);
+            if (prl_send_ext_chunk(prl, prl->chunk_tx_pending_num) != FASTCHG_ERR_BUSY) {
+                prl->chunk_tx_pending = false;
+            }
         } else if (prl->chunk_rx_req_pending) {
-            prl->chunk_rx_req_pending = false;
-            (void)prl_send_chunk_req(prl, prl->chunk_sop, prl->chunk_msg_type, prl->chunk_rx_req_num);
+            if (prl_send_chunk_req(prl, prl->chunk_sop, prl->chunk_msg_type, prl->chunk_rx_req_num) != FASTCHG_ERR_BUSY) {
+                prl->chunk_rx_req_pending = false;
+            }
         }
     }
     if (prl->chunk_state != PRL_CHUNK_IDLE && (int32_t)(now_ms - prl->chunk_deadline_ms) >= 0) {
