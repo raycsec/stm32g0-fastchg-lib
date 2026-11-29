@@ -119,7 +119,6 @@ static void pe_handle_sink_rdo(pd_pe_t *pe, uint32_t rdo) {
         }
     }
 
-    pe->src_pd_goodcrc_seen = true;
     pe->pps_hb_ts_ms = pe_now(pe);
     if (pe->interlock) { fastchg_interlock_set(pe->interlock, FASTCHG_LOCK_PD_ACTIVE); }
     pe->src_target_mv = (uint16_t)req_mv;
@@ -381,8 +380,7 @@ static void pe_on_prl_event(void *owner, fastchg_err_t status, bool hard_reset) 
     if (!pe) { return; }
 #if FASTCHG_ENABLE_PD_SOURCE
     if (status == FASTCHG_OK && !hard_reset && pe->prl.prole == FASTCHG_ROLE_SOURCE) {
-        pe->src_pd_goodcrc_seen = true;
-        if (pe->interlock) { fastchg_interlock_set(pe->interlock, FASTCHG_LOCK_PD_ACTIVE); }
+            if (pe->interlock) { fastchg_interlock_set(pe->interlock, FASTCHG_LOCK_PD_ACTIVE); }
     }
 #endif
     if (hard_reset) {
@@ -459,7 +457,6 @@ void pd_pe_on_attach(pd_pe_t *pe, fastchg_power_role_t role, fastchg_cc_pin_t po
         pd_prl_set_roles(&pe->prl, FASTCHG_ROLE_SOURCE, FASTCHG_DATA_DFP, PD_SPEC_REV_3_X);
         pe->flags |= PE_FLAG_VCONN;
 #if FASTCHG_ENABLE_PD_SOURCE
-        pe->src_pd_goodcrc_seen = false;
 #endif
         pe->pps_hb_ts_ms = now; pe->epr_hb_ts_ms = now;
         if (pe->interlock) { fastchg_interlock_set(pe->interlock, FASTCHG_LOCK_SOURCE); }

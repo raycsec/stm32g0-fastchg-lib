@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3] - 2026-11-29
+### Removed
+- Dropped the write-only `pd_pe_t.src_pd_goodcrc_seen` field. PD-priority locking is already performed by `FASTCHG_LOCK_PD_ACTIVE` inside `pe_on_prl_event()` / `pe_handle_sink_rdo()`; the flag was never read and only occupied struct space.
+
+### Verification
+- GCC 15.2 / Clang 21 ASan+UBSan: 220 PASSED, 0 FAILED; fuzz suite 2/2.
+- `gcc -O0 -fanalyzer`, Cppcheck, Valgrind: clean.
+
 ## [0.1.2] - 2026-11-29
 ### Added
 - OTG Source-Mode engine: `lock_local_power()` anti-loop bring-up/teardown, BC 1.2 DCP 0.6 V mirror, QC 2.0/3.0/3+ Source with hard PD-priority mutex, `fastchg_source_set_power_budget()` (50 W / 100 W / 140 W+ EPR/AVS/PPS dynamic renegotiation + proactive `Alert`), 15 s `tPPSTimeout` & 500 ms EPR Source watchdogs, and hot-swap battery Ref 4/5/6/7 mapping.

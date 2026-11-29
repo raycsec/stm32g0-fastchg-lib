@@ -80,7 +80,6 @@ typedef struct {
     uint32_t bleed_start_ms;
     uint32_t src_re_adv_count;
     uint8_t active_slots_mask;
-    bool src_pd_goodcrc_seen;
 #endif
 
     uint8_t snk_pdo_count;
