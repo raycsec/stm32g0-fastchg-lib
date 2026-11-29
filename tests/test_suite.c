@@ -929,6 +929,25 @@ static void test_otg_source_supplement(void) {
     fastchg_poll(&fc, env.now_ms);
     CHECK(env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) == 0u,
           "Missing EPR KeepAlive for >=500ms triggers Source Hard Reset");
+
+    /* 7. Source EPR ENTER arriving >500ms after attach must refresh the 500ms watchdog baseline */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    fc.limits.source_max_mw = 240000u;
+    fc.limits.source_max_mv = 48000u;
+    fc.pe.state = PE_SRC_READY;
+    fc.pe.state_ts_ms = env.now_ms;
+    env.vbus_mv = 5000u; fastchg_poll(&fc, env.now_ms);
+    env.now_ms += 900u;
+    {
+        uint32_t enter = ((uint32_t)PD_EPRM_ACTION_ENTER << 24) | ((uint32_t)140u << 16);
+        sim_peer_send_data(&env, FASTCHG_SOP, PD_DATA_EPR_MODE, &enter, 1u);
+    }
+    CHECK((fc.pe.flags & PE_FLAG_EPR) != 0u && fc.pe.epr_hb_ts_ms == env.now_ms,
+          "Source EPR ENTER refreshes 500ms watchdog baseline");
+    fastchg_poll(&fc, env.now_ms);
+    CHECK(!env.hard_reset_sent && (fc.pe.flags & PE_FLAG_EPR) != 0u,
+          "Source EPR ENTER after 900ms does not trip a false Hard Reset");
 }
 
 int main(void) {

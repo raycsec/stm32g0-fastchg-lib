@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.5] - 2026-11-29
+### Fixed
+- Source EPR entry (`PD_EPRM_ACTION_ENTER`) now refreshes `epr_hb_ts_ms`. Previously only `PE_FLAG_EPR` was set, so an EPR request arriving later than 500 ms after attach immediately tripped the 500 ms Source watchdog and forced a spurious Hard Reset.
+
+### Added
+- Regression test: Source EPR ENTER at +900 ms must refresh the watchdog baseline and must not send Hard Reset.
 ## [0.1.4] - 2026-11-29
 ### Added
 - `tests/test_scenarios.c`: six real-world scenario suites (dual-slot hot-unplug 140 W->50 W, QC-vs-PD mutex, live PR_Swap under load, CH442E/USB-SOF interlock, AWD OVP cutoff and recovery, boundary + 32-bit tick wrap).

@@ -357,6 +357,10 @@ static void pe_on_prl_rx(void *owner, const pd_prl_msg_t *msg) {
                         if (max_mw >= 140000u && (!pe->limits || pe->limits->source_max_mv >= 28000u)) {
                             uint32_t ok = ((uint32_t)PD_EPRM_ACTION_ENTER_OK << 24);
                             pe->flags |= PE_FLAG_EPR;
+                            /* Start the 500 ms Source watchdog from the moment EPR is entered,
+                               otherwise an EPR request arriving later than 500 ms after attach
+                               would immediately trip a false Hard Reset. */
+                            pe->epr_hb_ts_ms = now;
                             (void)pd_prl_send_data(&pe->prl, FASTCHG_SOP, PD_DATA_EPR_MODE, &ok, 1u);
                             (void)pd_pe_source_broadcast_epr_caps(pe, max_mw);
                         } else {
