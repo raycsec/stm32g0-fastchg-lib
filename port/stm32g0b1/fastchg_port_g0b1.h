@@ -14,6 +14,7 @@ typedef struct {
     pd_prl_t *prl;
     pd_typec_t *typec;
     volatile bool tx_busy;
+    volatile bool tx_draining;
     uint8_t rx_dma_buf[FASTCHG_PD_MAX_RAW_LEN];
     uint8_t tx_dma_buf[FASTCHG_PD_MAX_RAW_LEN];
 #endif

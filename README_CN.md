@@ -49,9 +49,9 @@ docs/               规范与寄存器核验矩阵、架构说明与移植文档
 
 | 配置 Profile | 核心 `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A：极简 PD-Sink-Only | `19,961 B` | `0 B` | `0 B` | `1,152 B` |
-| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `49,114 B` | `0 B` | `0 B` | `1,808 B` |
-| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `65,671 B` | `0 B` | `0 B` | `1,864 B` |
+| Profile A：极简 PD-Sink-Only | `20,032 B` | `0 B` | `0 B` | `1,152 B` |
+| Profile B：标准 Hub（PD DRP + PPS + 扩展电池/状态 + BC 1.2/QC/UFCS 40 W） | `49,872 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile C：全功能（全协议 + 4 私有协议 + 观察器 + 插件） | `66,469 B` | `0 B` | `0 B` | `1,864 B` |
 
 ## 4. 项目集成步骤
 
@@ -129,7 +129,7 @@ void app_loop(void) {
 make clean && make all && make test
 make asan
 make analyzer
-make hw_crc_test         # FASTCHG_USE_HW_CRC=1 静态库链接与 123 项扩展测试
+make hw_crc_test         # FASTCHG_USE_HW_CRC=1 静态库链接与 150 项扩展测试
 make non_sim_port        # 裸机非 SIM_MMIO STM32G0B1 移植层编译核验
 make stripped_size
 make profile_matrix

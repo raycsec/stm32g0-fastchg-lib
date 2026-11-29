@@ -302,43 +302,6 @@ fastchg_err_t dpdm_source_on_qc_pulse(dpdm_engine_t *eng, bool inc, bool is_qc3_
 #endif
 
 #if FASTCHG_ENABLE_UFCS
-#if FASTCHG_ENABLE_UFCS_SOURCE
-typedef struct {
-    uint16_t min_mv;
-    uint16_t max_mv;
-    uint16_t min_ma;
-    uint16_t max_ma;
-} ufcs_src_cap_t;
-
-/* Single source of truth for UFCS Source output capability. The GET_OUT_CAP
-   reply and REQUEST validation both derive from fastchg_limits_t, so the
-   Source can never grant a voltage/current point it did not advertise. */
-static uint8_t ufcs_source_caps(const dpdm_engine_t *eng, ufcs_src_cap_t *out, uint8_t max_n) {
-    static const uint16_t tier_lo[3] = { 3400u, 5500u, 11000u };
-    static const uint16_t tier_hi[3] = { 5500u, 11000u, 48000u };
-    uint32_t vmax = (eng->limits && eng->limits->source_max_mv > 0u) ? eng->limits->source_max_mv : 20000u;
-    uint32_t imax = (eng->limits && eng->limits->source_max_ma > 0u) ? eng->limits->source_max_ma : 5000u;
-    uint32_t pmax = (eng->limits && eng->limits->source_max_mw > 0u) ? eng->limits->source_max_mw : 100000u;
-    uint8_t i, n = 0u;
-    if (!out) { return 0u; }
-    for (i = 0u; i < 3u && n < max_n; ++i) {
-        uint32_t lo = tier_lo[i], hi = tier_hi[i], ma;
-        if (vmax < lo) { continue; }
-        if (hi > vmax) { hi = vmax; }
-        ma = imax;
-        if (pmax > 0u && hi > 0u && ma > (pmax * 1000u) / hi) { ma = (pmax * 1000u) / hi; }
-        if (ma < 500u) { continue; }
-        out[n].min_mv = (uint16_t)lo;
-        out[n].max_mv = (uint16_t)hi;
-        out[n].min_ma = 500u;
-        out[n].max_ma = (uint16_t)ma;
-        n++;
-        if (hi == vmax) { break; }
-    }
-    return n;
-}
-#endif
-
 static fastchg_err_t ufcs_tx_rx(dpdm_engine_t *eng, uint8_t mtype, uint8_t cmd,
                                 const uint8_t *pl, uint8_t plen,
                                 uint8_t *rx_buf, uint16_t rx_max, uint16_t *rx_len) {
@@ -554,6 +517,45 @@ fastchg_err_t dpdm_sink_ufcs_exit(dpdm_engine_t *eng) {
     return FASTCHG_OK;
 }
 
+#if FASTCHG_ENABLE_UFCS_SOURCE
+static uint8_t dpdm_ufcs_build_source_caps(const dpdm_engine_t *eng, fastchg_ufcs_cap_t *out, uint8_t max_n) {
+    /* Single source of truth: derive UFCS Output_Capabilities from hardware limits & auth ceiling */
+    static const uint16_t band_min[4] = { 3400u, 5500u, 11000u, 21000u };
+    static const uint16_t band_max[4] = { 5500u, 11000u, 21000u, 36000u };
+    static const uint16_t band_cur[4] = { 3000u, 6000u, 6000u, 6000u };
+    uint32_t lim_mv = (eng->limits && eng->limits->source_max_mv > 0u) ? eng->limits->source_max_mv : 11000u;
+    uint32_t lim_ma = (eng->limits && eng->limits->source_max_ma > 0u) ? eng->limits->source_max_ma : 3600u;
+    uint32_t lim_mw = (eng->limits && eng->limits->source_max_mw > 0u) ? eng->limits->source_max_mw : 40000u;
+    uint8_t i, cnt = 0u;
+
+    if (!eng->ov.ufcs.authenticated && lim_mw > 40000u) { lim_mw = 40000u; }
+    if (lim_mv > 36000u) { lim_mv = 36000u; }
+    if (lim_ma > 6000u)  { lim_ma = 6000u; }
+
+    for (i = 0u; i < 4u && cnt < max_n; ++i) {
+        uint32_t lo = band_min[i];
+        uint32_t hi = (lim_mv < band_max[i]) ? lim_mv : band_max[i];
+        uint32_t ma = (lim_ma < band_cur[i]) ? lim_ma : band_cur[i];
+        uint32_t p_ma;
+        if (lim_mv < lo || hi <= lo) { break; }
+        p_ma = (uint32_t)(((uint64_t)lim_mw * 1000u) / hi);
+        if (ma > p_ma) { ma = p_ma; }
+        ma = (ma / 10u) * 10u;
+        hi = (hi / 10u) * 10u;
+        if (ma < 500u || hi <= lo) { break; }
+        out[cnt].mode_idx = (uint8_t)(cnt + 1u);
+        out[cnt].min_mv = (uint16_t)lo;
+        out[cnt].max_mv = (uint16_t)hi;
+        out[cnt].min_ma = 500u;
+        out[cnt].max_ma = (uint16_t)ma;
+        out[cnt].step_mv = 10u;
+        out[cnt].step_ma = 10u;
+        cnt++;
+    }
+    return cnt;
+}
+#endif
+
 fastchg_err_t dpdm_source_handle_ufcs_rx(dpdm_engine_t *eng, const uint8_t *frame, uint16_t len) {
 #if !FASTCHG_ENABLE_UFCS_SOURCE
     (void)eng; (void)frame; (void)len; return FASTCHG_ERR_NO_SUPPORT;
@@ -575,25 +577,26 @@ fastchg_err_t dpdm_source_handle_ufcs_rx(dpdm_engine_t *eng, const uint8_t *fram
         rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
                                       eng->ov.ufcs.ver, UFCS_MTYPE_CTRL, UFCS_CTRL_ACK, NULL, 0u);
     } else if (mtype == UFCS_MTYPE_CTRL && cmd == UFCS_CTRL_GET_OUT_CAP) {
-        ufcs_src_cap_t table[3];
-        uint8_t bytes[24], n, i;
-        memset(bytes, 0, sizeof(bytes));
-        n = ufcs_source_caps(eng, table, 3u);
-        if (n == 0u) {
-            rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
-                                          eng->ov.ufcs.ver, UFCS_MTYPE_DATA, UFCS_DATA_REFUSE, NULL, 0u);
-        } else {
-            for (i = 0u; i < n; ++i) {
-                uint8_t *c = &bytes[(uint16_t)i * 8u];
-                c[0] = (uint8_t)(((i + 1u) & 0x0Fu) << 4);
-                c[1] = (uint8_t)(table[i].min_ma / 10u);
-                c[2] = (uint8_t)((table[i].max_ma / 10u) >> 8); c[3] = (uint8_t)((table[i].max_ma / 10u) & 0xFFu);
-                c[4] = (uint8_t)((table[i].min_mv / 10u) >> 8); c[5] = (uint8_t)((table[i].min_mv / 10u) & 0xFFu);
-                c[6] = (uint8_t)((table[i].max_mv / 10u) >> 8); c[7] = (uint8_t)((table[i].max_mv / 10u) & 0xFFu);
-            }
-            rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
-                                          eng->ov.ufcs.ver, UFCS_MTYPE_DATA, UFCS_DATA_OUT_CAP, bytes, (uint8_t)(n * 8u));
+        fastchg_ufcs_cap_t src_caps[4];
+        uint8_t caps[32];
+        uint8_t cnt = dpdm_ufcs_build_source_caps(eng, src_caps, 4u);
+        uint8_t i;
+        memset(caps, 0, sizeof(caps));
+        for (i = 0u; i < cnt; ++i) {
+            uint8_t *e = &caps[(uint16_t)i * 8u];
+            uint16_t min_i10 = (uint16_t)(src_caps[i].min_ma / 10u);
+            uint16_t max_i10 = (uint16_t)(src_caps[i].max_ma / 10u);
+            uint16_t min_v10 = (uint16_t)(src_caps[i].min_mv / 10u);
+            uint16_t max_v10 = (uint16_t)(src_caps[i].max_mv / 10u);
+            e[0] = (uint8_t)((src_caps[i].mode_idx & 0x0Fu) << 4);
+            e[1] = (uint8_t)(min_i10 & 0xFFu);
+            e[2] = (uint8_t)(max_i10 >> 8); e[3] = (uint8_t)(max_i10 & 0xFFu);
+            e[4] = (uint8_t)(min_v10 >> 8); e[5] = (uint8_t)(min_v10 & 0xFFu);
+            e[6] = (uint8_t)(max_v10 >> 8); e[7] = (uint8_t)(max_v10 & 0xFFu);
         }
+        rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
+                                      eng->ov.ufcs.ver, UFCS_MTYPE_DATA, UFCS_DATA_OUT_CAP,
+                                      caps, (uint8_t)(cnt * 8u));
     } else if (mtype == UFCS_MTYPE_CTRL && (cmd == UFCS_CTRL_EXIT || cmd == UFCS_CTRL_SOFT_RESET)) {
         rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
                                       eng->ov.ufcs.ver, UFCS_MTYPE_CTRL, UFCS_CTRL_ACK, NULL, 0u);
@@ -604,25 +607,27 @@ fastchg_err_t dpdm_source_handle_ufcs_rx(dpdm_engine_t *eng, const uint8_t *fram
         dpdm_reset(eng);
         return FASTCHG_OK;
     } else if (mtype == UFCS_MTYPE_DATA && cmd == UFCS_DATA_REQUEST) {
+        fastchg_ufcs_cap_t src_caps[4];
+        uint8_t cnt = dpdm_ufcs_build_source_caps(eng, src_caps, 4u);
+        uint8_t mode_idx = (plen >= 8u) ? (uint8_t)((pl[1] >> 4) & 0x0Fu) : 0u;
         uint32_t req_mv = (plen >= 8u) ? ((uint32_t)(((uint16_t)pl[4] << 8) | pl[5]) * 10u) : 0u;
         uint32_t req_ma = (plen >= 8u) ? ((uint32_t)(((uint16_t)pl[6] << 8) | pl[7]) * 10u) : 0u;
-        ufcs_src_cap_t table[3];
-        uint8_t n = ufcs_source_caps(eng, table, 3u), i, matched = 0u;
-        for (i = 0u; i < n; ++i) {
-            if (req_mv >= table[i].min_mv && req_mv <= table[i].max_mv &&
-                req_ma >= table[i].min_ma && req_ma <= table[i].max_ma) { matched = 1u; break; }
+        bool valid = false;
+        if (plen >= 8u && mode_idx >= 1u && mode_idx <= cnt) {
+            const fastchg_ufcs_cap_t *c = &src_caps[mode_idx - 1u];
+            if (req_mv >= c->min_mv && req_mv <= c->max_mv &&
+                req_ma >= c->min_ma && req_ma <= c->max_ma) {
+                valid = true;
+            }
         }
-        if (plen < 8u || !matched) {
+        if (!valid) {
             uint8_t ref_pl[4] = { 0u, 0u, 0u, 1u };
             rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
                                           eng->ov.ufcs.ver, UFCS_MTYPE_DATA, UFCS_DATA_REFUSE, ref_pl, 4u);
         } else {
-            if (!eng->ov.ufcs.authenticated &&
-                (((uint64_t)req_mv * (uint64_t)req_ma) / 1000u) > 40000u) {
-                req_ma = (uint32_t)(40000000u / req_mv);
-            }
+            uint16_t slew = (eng->limits && eng->limits->slew_mv_per_ms > 0u) ? eng->limits->slew_mv_per_ms : 15u;
             if (eng->pwr && eng->pwr->set_vbus_target &&
-                eng->pwr->set_vbus_target(eng->pwr->ctx, req_mv, req_ma, 15u) != FASTCHG_OK) {
+                eng->pwr->set_vbus_target(eng->pwr->ctx, req_mv, req_ma, slew) != FASTCHG_OK) {
                 uint8_t ref_pl[4] = { 0u, 0u, 0u, 2u };
                 rlen = dpdm_ufcs_encode_frame(resp, (uint16_t)sizeof(resp), UFCS_ADDR_SINK, mnum,
                                               eng->ov.ufcs.ver, UFCS_MTYPE_DATA, UFCS_DATA_REFUSE, ref_pl, 4u);

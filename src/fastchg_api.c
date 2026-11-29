@@ -373,11 +373,13 @@ fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_bro
     if (cfg->enable_ufcs_src && ctx->dpdm.state == DPDM_STATE_SRC_UFCS_ACTIVE) {
         uint32_t mv = (cfg->budget_mw >= 36000u) ? 11000u : 9000u;
         uint32_t ma = (uint32_t)(((uint64_t)cfg->budget_mw * 1000u) / mv);
-        uint8_t pwr_pl[4];
-        pwr_pl[0] = (uint8_t)((mv / 10u) >> 8); pwr_pl[1] = (uint8_t)((mv / 10u) & 0xFFu);
-        pwr_pl[2] = (uint8_t)((ma / 10u) >> 8); pwr_pl[3] = (uint8_t)((ma / 10u) & 0xFFu);
         if (dpdm_source_ufcs_push_power_change(&ctx->dpdm, mv, ma) == FASTCHG_OK) {
+#if FASTCHG_ENABLE_WIRE_OBSERVER
+            uint8_t pwr_pl[4];
+            pwr_pl[0] = (uint8_t)((mv / 10u) >> 8); pwr_pl[1] = (uint8_t)((mv / 10u) & 0xFFu);
+            pwr_pl[2] = (uint8_t)((ma / 10u) >> 8); pwr_pl[3] = (uint8_t)((ma / 10u) & 0xFFu);
             api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, FASTCHG_PROTO_UFCS_2_0, 0u, UFCS_DATA_POWER_CHANGE, false, 0u, pwr_pl, 4u);
+#endif
         }
     }
 #endif
@@ -389,7 +391,7 @@ fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_bro
         uint8_t i;
         uint32_t max_ma = (ctx->limits.source_max_ma > 0u) ? ctx->limits.source_max_ma : 5000u;
 #if FASTCHG_ENABLE_PD_EPR
-        uint32_t epr_bit = (cfg->enable_epr && cfg->budget_mw >= 100000u) ? (1u << 23) : 0u;
+        uint32_t epr_bit = (cfg->enable_epr && cfg->budget_mw >= 140000u) ? (1u << 23) : 0u;
 #else
         uint32_t epr_bit = 0u;
 #endif
@@ -416,7 +418,7 @@ fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_bro
         }
 #endif
 #if FASTCHG_ENABLE_PD_EPR
-        if (cfg->enable_epr && cfg->budget_mw >= 100000u && (ctx->pe.flags & PE_FLAG_EPR) != 0u) {
+        if (cfg->enable_epr && cfg->budget_mw >= 140000u && (ctx->pe.flags & PE_FLAG_EPR) != 0u) {
             err = pd_pe_source_broadcast_epr_caps(&ctx->pe, cfg->budget_mw);
             if (err == FASTCHG_ERR_BUSY) {
                 ctx->pe.deferred_epr_budget_mw = cfg->budget_mw;
@@ -424,13 +426,13 @@ fastchg_err_t fastchg_api_source_advertise(fastchg_ctx_t *ctx, const fastchg_bro
                 err = FASTCHG_OK;
             }
         } else {
-            if (!cfg->enable_epr && (ctx->pe.flags & PE_FLAG_EPR) != 0u) { (void)pd_pe_exit_epr(&ctx->pe); }
+            if ((!cfg->enable_epr || cfg->budget_mw < 140000u) && (ctx->pe.flags & PE_FLAG_EPR) != 0u) { (void)pd_pe_exit_epr(&ctx->pe); }
             err = pd_pe_source_set_pdos(&ctx->pe, pdos, n);
         }
 #else
         err = pd_pe_source_set_pdos(&ctx->pe, pdos, n);
 #endif
-    } else if (cfg->enable_epr && cfg->budget_mw >= 100000u) {
+    } else if (cfg->enable_epr && cfg->budget_mw >= 140000u) {
 #if FASTCHG_ENABLE_PD_EPR
         if ((ctx->pe.flags & PE_FLAG_EPR) != 0u) {
             err = pd_pe_source_broadcast_epr_caps(&ctx->pe, cfg->budget_mw);
@@ -608,6 +610,9 @@ fastchg_err_t fastchg_api_pd_bist_carrier(fastchg_ctx_t *ctx, bool enable) {
     if (enable) {
         err = pd_prl_send_data(&ctx->pe.prl, FASTCHG_SOP, PD_DATA_BIST, &bdo, 1u);
         if (err != FASTCHG_OK) { return err; }
+        /* Do not retry GoodCRC via pd_prl_tick() while UCPD is locked in continuous BIST Carrier Mode 2 */
+        ctx->pe.prl.tx_in_flight = false;
+        ctx->pe.prl.waiting_goodcrc = false;
     }
     if (ctx->pe.prl.ucpd && ctx->pe.prl.ucpd->set_bist_carrier) {
         (void)ctx->pe.prl.ucpd->set_bist_carrier(ctx->pe.prl.ucpd->ctx, enable);
@@ -705,10 +710,12 @@ fastchg_err_t fastchg_api_ufcs_authenticate(fastchg_ctx_t *ctx) { return ctx ? d
 fastchg_err_t fastchg_api_ufcs_request(fastchg_ctx_t *ctx, uint32_t mv, uint32_t ma) {
     fastchg_err_t err = ctx ? dpdm_sink_ufcs_request(&ctx->dpdm, mv, ma) : FASTCHG_ERR_INVALID_ARG;
     if (err == FASTCHG_OK) {
+#if FASTCHG_ENABLE_WIRE_OBSERVER
         uint8_t req_pl[4];
         req_pl[0] = (uint8_t)((mv / 10u) >> 8); req_pl[1] = (uint8_t)((mv / 10u) & 0xFFu);
         req_pl[2] = (uint8_t)((ma / 10u) >> 8); req_pl[3] = (uint8_t)((ma / 10u) & 0xFFu);
         api_emit_wire(ctx, FASTCHG_DIR_TX, FASTCHG_BUS_DPDM, ctx->dpdm.active_proto, 0u, UFCS_DATA_REQUEST, false, (uint16_t)mv, req_pl, 4u);
+#endif
     }
     return err;
 }

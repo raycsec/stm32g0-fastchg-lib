@@ -49,9 +49,9 @@ Measured with `gcc 12.2.0` (`-std=c99 -Wall -Wextra -Wpedantic -Werror -Os -ffun
 
 | Profile | Core `.text` | `.data` | `.bss` | `sizeof(fastchg_ctx_t)` |
 |---|---:|---:|---:|---:|
-| Profile A: Minimal PD-Sink-Only | `19,961 B` | `0 B` | `0 B` | `1,152 B` |
-| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `49,114 B` | `0 B` | `0 B` | `1,808 B` |
-| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `65,671 B` | `0 B` | `0 B` | `1,864 B` |
+| Profile A: Minimal PD-Sink-Only | `20,032 B` | `0 B` | `0 B` | `1,152 B` |
+| Profile B: Standard Hub (PD DRP + PPS + Ext Bat/Status + BC 1.2/QC/UFCS 40 W) | `49,872 B` | `0 B` | `0 B` | `1,808 B` |
+| Profile C: Full Features (All protocols + 4 Vendors + Observer + Plugin) | `66,469 B` | `0 B` | `0 B` | `1,864 B` |
 
 ## 4. Integration Steps
 
@@ -129,7 +129,7 @@ void app_loop(void) {
 make clean && make all && make test
 make asan
 make analyzer
-make hw_crc_test         # FASTCHG_USE_HW_CRC=1 static archive link & 123-assertion test
+make hw_crc_test         # FASTCHG_USE_HW_CRC=1 static archive link & 150-assertion test
 make non_sim_port        # Bare-metal non-SIM_MMIO STM32G0B1 port compile audit
 make stripped_size
 make profile_matrix

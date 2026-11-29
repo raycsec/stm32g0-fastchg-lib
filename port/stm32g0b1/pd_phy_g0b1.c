@@ -1,6 +1,14 @@
 #include <string.h>
 #include "fastchg_port_g0b1.h"
 
+#include "stm32g0b1_regs.h"
+
+#ifdef FASTCHG_STM32G0B1_SIM_MMIO
+g0b1_sim_mmio_t g_fastchg_g0b1_mmio;
+#endif
+
+#if FASTCHG_ENABLE_PD
+
 #if !defined(FASTCHG_STM32G0B1_SIM_MMIO) && (defined(__ARM_ARCH) || defined(__arm__))
 static inline uint32_t g0b1_irq_save(void) {
     uint32_t primask;
@@ -16,13 +24,6 @@ static inline void g0b1_irq_restore(uint32_t primask) {
 static uint32_t g0b1_irq_save(void) { return 0u; }
 static void g0b1_irq_restore(uint32_t primask) { (void)primask; }
 #endif
-#include "stm32g0b1_regs.h"
-
-#ifdef FASTCHG_STM32G0B1_SIM_MMIO
-g0b1_sim_mmio_t g_fastchg_g0b1_mmio;
-#endif
-
-#if FASTCHG_ENABLE_PD
 
 static void g0b1_dmamux_route_safe(uint8_t dma1_ch_idx, uint8_t req_id) {
     /* ES0548 §2.5.4: disable DMA channel and clear DMAREQ_ID before programming new route */
@@ -49,6 +50,7 @@ static fastchg_err_t g0b1_ucpd_init(void *ctx) {
         return FASTCHG_ERR_INVALID_ARG;
     }
     port->tx_busy = false;
+    port->tx_draining = false;
 
     /* Enable RCC clocks: DMA1, GPIOA/B, SYSCFG, UCPD1 + readback barrier */
     G0B1_RCC->AHBENR  |= (1u << 0);            /* DMA1EN */
@@ -148,6 +150,9 @@ static fastchg_err_t g0b1_ucpd_tx_packet(void *ctx, fastchg_sop_t sop, const uin
         const uint32_t tx_done_mask = G0B1_UCPD_SR_TXMSGSENT | G0B1_UCPD_SR_TXMSGDISC |
                                       G0B1_UCPD_SR_TXMSGABT | G0B1_UCPD_SR_TXUND;
         uint32_t irq_state = g0b1_irq_save();
+        /* Suppress PRL tx_done callbacks while draining a prior frame (save/restore for nested ISR safety) */
+        bool prev_draining = port->tx_draining;
+        port->tx_draining = true;
         while (port->tx_busy && --guard > 0u) {
             uint32_t sr_now = G0B1_UCPD1->SR;
             if ((sr_now & tx_done_mask) != 0u) {
@@ -159,16 +164,13 @@ static fastchg_err_t g0b1_ucpd_tx_packet(void *ctx, fastchg_sop_t sop, const uin
                     G0B1_UCPD1->CFG1 |= G0B1_UCPD_CFG1_UCPDEN;
                     g0b1_arm_rx_dma(port);
                     port->tx_busy = false;
-                    if (port->prl) { pd_prl_on_phy_tx_done(port->prl, FASTCHG_ERR_HW_FAULT); }
                 } else if ((sr_now & G0B1_UCPD_SR_TXMSGSENT) != 0u) {
                     G0B1_UCPD1->ICR = G0B1_UCPD_SR_TXMSGSENT;
                     port->tx_busy = false;
-                    if (port->prl) { pd_prl_on_phy_tx_done(port->prl, FASTCHG_OK); }
                 } else {
                     G0B1_DMA1->CH[4].CCR &= ~1u;
                     G0B1_UCPD1->ICR = (sr_now & (G0B1_UCPD_SR_TXMSGABT | G0B1_UCPD_SR_TXMSGDISC));
                     port->tx_busy = false;
-                    if (port->prl) { pd_prl_on_phy_tx_done(port->prl, FASTCHG_ERR_BUSY); }
                 }
                 break;
             }
@@ -176,6 +178,7 @@ static fastchg_err_t g0b1_ucpd_tx_packet(void *ctx, fastchg_sop_t sop, const uin
             g0b1_irq_restore(irq_state);
             irq_state = g0b1_irq_save();
         }
+        port->tx_draining = prev_draining;
         if (port->tx_busy) {
             g0b1_irq_restore(irq_state);
             return FASTCHG_ERR_BUSY;
@@ -280,6 +283,36 @@ static fastchg_err_t g0b1_ucpd_bist(void *ctx, bool en) {
     fastchg_g0b1_port_t *port = (fastchg_g0b1_port_t *)ctx;
     uint32_t irq_state = g0b1_irq_save();
     if (en) {
+#ifndef FASTCHG_STM32G0B1_SIM_MMIO
+        if (port && port->tx_busy) {
+            /* Drain any in-flight PD_DATA_BIST frame before switching UCPD into continuous carrier mode */
+            uint32_t guard = 20000u;
+            const uint32_t tx_done_mask = G0B1_UCPD_SR_TXMSGSENT | G0B1_UCPD_SR_TXMSGDISC |
+                                          G0B1_UCPD_SR_TXMSGABT | G0B1_UCPD_SR_TXUND;
+            bool prev_draining = port->tx_draining;
+            port->tx_draining = true;
+            while (port->tx_busy && --guard > 0u) {
+                uint32_t sr_now = G0B1_UCPD1->SR;
+                if ((sr_now & tx_done_mask) != 0u) {
+                    if ((sr_now & G0B1_UCPD_SR_TXUND) != 0u) {
+                        G0B1_DMA1->CH[4].CCR &= ~1u;
+                        G0B1_UCPD1->ICR = G0B1_UCPD_SR_TXUND;
+                        G0B1_UCPD1->CFG1 &= ~G0B1_UCPD_CFG1_UCPDEN;
+                        G0B1_UCPD1->CFG1 |= G0B1_UCPD_CFG1_UCPDEN;
+                        g0b1_arm_rx_dma(port);
+                    } else {
+                        G0B1_DMA1->CH[4].CCR &= ~1u;
+                        G0B1_UCPD1->ICR = (sr_now & tx_done_mask);
+                    }
+                    port->tx_busy = false;
+                    break;
+                }
+                g0b1_irq_restore(irq_state);
+                irq_state = g0b1_irq_save();
+            }
+            port->tx_draining = prev_draining;
+        }
+#endif
         G0B1_DMA1->CH[4].CCR &= ~1u;
 #ifndef FASTCHG_STM32G0B1_SIM_MMIO
         if (port) { port->tx_busy = true; }
@@ -316,21 +349,21 @@ void fastchg_g0b1_ucpd1_isr(fastchg_g0b1_port_t *port) {
         G0B1_UCPD1->CFG1 &= ~G0B1_UCPD_CFG1_UCPDEN;
         G0B1_UCPD1->CFG1 |= G0B1_UCPD_CFG1_UCPDEN;
         g0b1_arm_rx_dma(port);
-        if (port->prl) {
+        if (port->prl && !port->tx_draining) {
             pd_prl_on_phy_tx_done(port->prl, FASTCHG_ERR_HW_FAULT);
         }
         return; /* UCPDEN reset invalidated remaining SR/RX_PAYSZR snapshot */
     } else if ((sr & G0B1_UCPD_SR_TXMSGSENT) != 0u) {
         port->tx_busy = false;
         G0B1_UCPD1->ICR = G0B1_UCPD_SR_TXMSGSENT;
-        if (port->prl) {
+        if (port->prl && !port->tx_draining) {
             pd_prl_on_phy_tx_done(port->prl, FASTCHG_OK);
         }
     } else if ((sr & (G0B1_UCPD_SR_TXMSGABT | G0B1_UCPD_SR_TXMSGDISC)) != 0u) {
         port->tx_busy = false;
         G0B1_DMA1->CH[4].CCR &= ~1u;
         G0B1_UCPD1->ICR = (sr & (G0B1_UCPD_SR_TXMSGABT | G0B1_UCPD_SR_TXMSGDISC));
-        if (port->prl) {
+        if (port->prl && !port->tx_draining) {
             pd_prl_on_phy_tx_done(port->prl, FASTCHG_ERR_BUSY);
         }
     }
@@ -383,6 +416,8 @@ void fastchg_g0b1_bind_ucpd(fastchg_g0b1_port_t *port, pd_prl_t *prl, pd_typec_t
     }
     port->prl = prl;
     port->typec = typec;
+    port->tx_busy = false;
+    port->tx_draining = false;
     out_hal->init = g0b1_ucpd_init;
     out_hal->set_cc_termination = g0b1_ucpd_set_cc_term;
     out_hal->select_cc_polarity = g0b1_ucpd_select_cc;

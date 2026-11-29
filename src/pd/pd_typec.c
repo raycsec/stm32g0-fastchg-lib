@@ -190,10 +190,13 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
             uint8_t active_cc = (tc->polarity == FASTCHG_CC1) ? cc1 : cc2;
             if (tc->swap_in_progress && (uint32_t)(now_ms - tc->state_ts_ms) >= 480u /* tPSSourceOn max */) {
                 tc->swap_in_progress = false;
+                tc->state_ts_ms = now_ms;
             }
             if (!tc->swap_in_progress && active_cc != CC_SRC_RD) {
-                tc->detach_debouncing = true;
-                if ((now_ms - tc->state_ts_ms) >= PD_T_PD_DEBOUNCE_MS) {
+                if (!tc->detach_debouncing) {
+                    tc->detach_debouncing = true;
+                    tc->state_ts_ms = now_ms;
+                } else if ((now_ms - tc->state_ts_ms) >= PD_T_PD_DEBOUNCE_MS) {
                     tc->detach_debouncing = false;
                     tc->attached = false;
                     tc->polarity = FASTCHG_CC_NONE;
@@ -203,7 +206,9 @@ void pd_typec_tick(pd_typec_t *tc, uint32_t now_ms) {
                 }
             } else {
                 tc->detach_debouncing = false;
-                tc->state_ts_ms = now_ms;
+                if (!tc->swap_in_progress) {
+                    tc->state_ts_ms = now_ms;
+                }
             }
             break;
         }

@@ -744,40 +744,275 @@ static void test_round9_regressions(void) {
               fc.dpdm.current_mv == 11000u && fc.dpdm.current_ma == 3000u,
               "R9: UFCS Source parses T/TAF 083-2022 Table 17 Request (11V/3A)");
     }
+}
 
-    /* 11d. UFCS Source must never grant a point outside its advertised GET_OUT_CAP table.
-       The broadcast table is derived from limits.source_max_mv / _ma / _mw. */
+/* ============================================================================
+ * 12. Round 11 Regressions (ATTACHED_SRC FRS timeout, SOP' lock, PR_Swap PS_RDY, BIST)
+ * ============================================================================ */
+static void test_round11_regressions(void) {
+    sim_env_t env;
+    fastchg_ctx_t fc;
+    uint32_t i;
+
+    /* 12a. ATTACHED_SRC swap_in_progress clears after 480ms even with 10ms periodic ticks */
+    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    fc.pe.typec.state = TYPEC_STATE_ATTACHED_SNK;
+    fc.pe.typec.attached = true;
+    fc.pe.typec.polarity = FASTCHG_CC1;
+    fc.pe.typec.state_ts_ms = env.now_ms;
+    env.cc1_state = 1u; /* CC_SRC_RD */
+    env.cc2_state = 0u;
+    pd_typec_on_frs_rx(&fc.pe.typec);
+    CHECK(fc.pe.typec.swap_in_progress == true, "R11: FRS sets swap_in_progress");
+    for (i = 0u; i < 47u; ++i) {
+        env.now_ms += 10u;
+        pd_typec_tick(&fc.pe.typec, env.now_ms);
+    }
+    CHECK(fc.pe.typec.swap_in_progress == true, "R11: swap_in_progress still active at 470ms");
+    env.now_ms += 20u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    CHECK(fc.pe.typec.swap_in_progress == false, "R11: swap_in_progress expires at >=480ms despite 10ms ticks");
+    /* Subsequent CC open detaches cleanly after PD_T_PD_DEBOUNCE_MS */
+    env.cc1_state = 0u;
+    env.now_ms += 10u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    env.now_ms += 20u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    CHECK(fc.pe.typec.state == TYPEC_STATE_UNATTACHED_SRC && !fc.pe.typec.attached,
+          "R11: ATTACHED_SRC detaches cleanly after swap_in_progress expires");
+
+    /* 12b. Source SOP' E-Marker probe does NOT set FASTCHG_LOCK_PD_ACTIVE */
+    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    fastchg_interlock_clear(&fc.interlock, FASTCHG_LOCK_PD_ACTIVE);
+    CHECK(pd_pe_probe_emarker(&fc.pe, FASTCHG_SOP_PRIME) == FASTCHG_OK, "R11: Source SOP' cable probe sent");
+    CHECK(!fastchg_interlock_has(&fc.interlock, FASTCHG_LOCK_PD_ACTIVE),
+          "R11: SOP' GoodCRC does NOT set FASTCHG_LOCK_PD_ACTIVE");
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_QC3_0) == FASTCHG_OK,
+          "R11: D+/D- QC3.0 Source remains unblocked after SOP' E-Marker probe");
+
+    /* 12c. Source->Sink PR_Swap tolerates delayed PS_RDY (440ms) + Source_Cap (470ms) */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    fc.pe.state = PE_PRS_SRC_OFF;
+    fc.pe.typec.swap_in_progress = true;
+    fc.pe.state_ts_ms = env.now_ms;
+    env.vbus_mv = 500u;
+    sim_env_advance_ms(&env, &fc, 10u);
+    CHECK(fc.pe.state == PE_SNK_WAIT_CAP && fc.pe.prl.prole == FASTCHG_ROLE_SINK &&
+          fc.pe.typec.swap_in_progress == true,
+          "R11: PE_PRS_SRC_OFF transitions to Sink PE_SNK_WAIT_CAP with swap_in_progress");
+    sim_env_advance_ms(&env, &fc, 440u);
+    CHECK(fc.pe.state == PE_SNK_WAIT_CAP && fc.pe.snk_wait_cap_retries == 0u,
+          "R11: No premature Hard Reset during 440ms tPSSourceOn wait");
     {
-        fastchg_limits_t lim;
-        uint8_t frame[32], req_pl[8];
-        uint16_t flen;
+        uint16_t hdr = pd_hdr_make(PD_CTRL_PS_RDY, FASTCHG_DATA_DFP, 2u, FASTCHG_ROLE_SOURCE, 1u, 0u, false);
+        uint8_t raw[2];
+        pd_le16_write(raw, hdr);
+        pd_prl_on_phy_rx(&fc.pe.prl, FASTCHG_SOP, raw, 2u);
+    }
+    CHECK(fc.pe.typec.swap_in_progress == false && fc.pe.state == PE_SNK_WAIT_CAP,
+          "R11: PS_RDY in PE_SNK_WAIT_CAP clears swap_in_progress and refreshes tSinkWaitCap");
+    sim_env_advance_ms(&env, &fc, 30u);
+    sim_peer_send_src_caps_pd33_epr(&env, false);
+    CHECK(fc.pe.state == PE_SNK_READY && fc.pe.snk_wait_cap_retries == 0u,
+          "R11: Source_Capabilities accepted cleanly after delayed PR_Swap PS_RDY");
 
-        sim_env_init(&env, &fc, TYPEC_PORT_SRC);
-        fastchg_limits_default(&lim);
-        lim.source_max_mv = 11000u; lim.source_max_ma = 5000u; lim.source_max_mw = 55000u;
-        (void)fastchg_set_limits(&fc, &lim);
+    /* 12d. fastchg_api_pd_bist_carrier(true) clears PRL tx_in_flight/waiting_goodcrc */
+    sim_env_init(&env, &fc, TYPEC_PORT_SNK);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
+    CHECK(fastchg_api_pd_bist_carrier(&fc, true) == FASTCHG_OK &&
+          !fc.pe.prl.tx_in_flight && !fc.pe.prl.waiting_goodcrc,
+          "R11: BIST carrier enable suppresses spurious PRL GoodCRC retries");
+    CHECK(fastchg_api_pd_bist_carrier(&fc, false) == FASTCHG_OK,
+          "R11: BIST carrier disable succeeds");
+}
+
+/* ============================================================================
+ * 13. Round 12 Regressions (UFCS Source Single-Cap-Source, EPR 120W Exit, Sink->Src PR_Swap)
+ * ============================================================================ */
+static void test_round12_regressions(void) {
+    sim_env_t env;
+    fastchg_ctx_t fc;
+
+    /* 13a. UFCS Source: 3.4-11V hardware limit rejects 20V REQUEST and keeps VBUS at 5V */
+    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    fc.limits.source_max_mv = 11000u;
+    fc.limits.source_max_ma = 3600u;
+    fc.limits.source_max_mw = 40000u;
+    CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_UFCS_2_0) == FASTCHG_OK,
+          "R12: UFCS Source started (11V limit)");
+    {
+        uint8_t req20[8] = { 0u, (2u << 4), 0u, 0u,
+                             (uint8_t)(2000u >> 8), (uint8_t)(2000u & 0xFFu),
+                             (uint8_t)(200u >> 8), (uint8_t)(200u & 0xFFu) };
+        uint8_t frame[32];
+        uint16_t flen = dpdm_ufcs_encode_frame(frame, sizeof(frame), UFCS_ADDR_SOURCE, 1u, 2u,
+                                               UFCS_MTYPE_DATA, UFCS_DATA_REQUEST, req20, 8u);
+        fc.dpdm.current_mv = 5000u;
         env.vbus_mv = 5000u;
-        CHECK(dpdm_source_start(&fc.dpdm, FASTCHG_PROTO_UFCS_2_0) == FASTCHG_OK,
-              "R9: UFCS Source restarted with 11V ceiling");
-
-        /* 20V is outside the 11V ceiling: must be refused, VBUS stays at 5V. */
-        req_pl[0] = 0u; req_pl[1] = (2u << 4); req_pl[2] = 0u; req_pl[3] = 0u;
-        req_pl[4] = (uint8_t)(2000u >> 8); req_pl[5] = (uint8_t)(2000u & 0xFFu);
-        req_pl[6] = (uint8_t)(500u >> 8);  req_pl[7] = (uint8_t)(500u & 0xFFu);
-        flen = dpdm_ufcs_encode_frame(frame, sizeof(frame), UFCS_ADDR_SOURCE, 4u, UFCS_VER_2_0,
-                                      UFCS_MTYPE_DATA, UFCS_DATA_REQUEST, req_pl, 8u);
         CHECK(flen > 0u && dpdm_source_handle_ufcs_rx(&fc.dpdm, frame, flen) == FASTCHG_OK &&
               fc.dpdm.current_mv == 5000u && env.vbus_mv == 5000u,
-              "R9: UFCS Source refuses 20V request when advertised ceiling is 11V");
-
-        /* 11V is at the advertised ceiling: must be accepted. */
-        req_pl[4] = (uint8_t)(1100u >> 8); req_pl[5] = (uint8_t)(1100u & 0xFFu);
-        flen = dpdm_ufcs_encode_frame(frame, sizeof(frame), UFCS_ADDR_SOURCE, 5u, UFCS_VER_2_0,
-                                      UFCS_MTYPE_DATA, UFCS_DATA_REQUEST, req_pl, 8u);
-        CHECK(flen > 0u && dpdm_source_handle_ufcs_rx(&fc.dpdm, frame, flen) == FASTCHG_OK &&
-              fc.dpdm.current_mv == 11000u && env.vbus_mv == 11000u,
-              "R9: UFCS Source accepts 11V/0.5A at its advertised ceiling");
+              "R12: UFCS Source refuses out-of-range 20V REQUEST when only 3.4-11V advertised");
     }
+    /* 13b. UFCS Source: 20V limit derives Mode 3 (11-20V / <=2A unauth 40W), accepts 20V/2A, refuses 20V/3A */
+    fc.limits.source_max_mv = 20000u;
+    fc.limits.source_max_ma = 5000u;
+    fc.limits.source_max_mw = 100000u;
+    {
+        uint8_t req20_3a[8] = { 0u, (3u << 4), 0u, 0u,
+                                (uint8_t)(2000u >> 8), (uint8_t)(2000u & 0xFFu),
+                                (uint8_t)(300u >> 8), (uint8_t)(300u & 0xFFu) };
+        uint8_t req20_2a[8] = { 0u, (3u << 4), 0u, 0u,
+                                (uint8_t)(2000u >> 8), (uint8_t)(2000u & 0xFFu),
+                                (uint8_t)(200u >> 8), (uint8_t)(200u & 0xFFu) };
+        uint8_t frame[32];
+        uint16_t flen = dpdm_ufcs_encode_frame(frame, sizeof(frame), UFCS_ADDR_SOURCE, 2u, 2u,
+                                               UFCS_MTYPE_DATA, UFCS_DATA_REQUEST, req20_3a, 8u);
+        CHECK(flen > 0u && dpdm_source_handle_ufcs_rx(&fc.dpdm, frame, flen) == FASTCHG_OK &&
+              fc.dpdm.current_mv == 5000u,
+              "R12: UFCS Source refuses unauthenticated 20V/3A (60W > 40W cap)");
+        flen = dpdm_ufcs_encode_frame(frame, sizeof(frame), UFCS_ADDR_SOURCE, 3u, 2u,
+                                      UFCS_MTYPE_DATA, UFCS_DATA_REQUEST, req20_2a, 8u);
+        CHECK(flen > 0u && dpdm_source_handle_ufcs_rx(&fc.dpdm, frame, flen) == FASTCHG_OK &&
+              fc.dpdm.current_mv == 20000u && fc.dpdm.current_ma == 2000u,
+              "R12: UFCS Source accepts Mode 3 20V/2A derived from hardware limits");
+    }
+
+    /* 13c. EPR Source budget drop into 100W-140W (120W) cleanly exits EPR */
+    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    fc.pe.cable.flags = FASTCHG_CBL_VERIFIED | FASTCHG_CBL_EPR;
+    fc.pe.cable.max_ma = 5000u;
+    fc.pe.cable.max_mv = 50000u;
+    fc.pe.flags |= PE_FLAG_EPR;
+    CHECK(pd_pe_source_set_power_budget(&fc.pe, 120000u, 0u) == FASTCHG_OK &&
+          (fc.pe.flags & PE_FLAG_EPR) == 0u,
+          "R12: EPR Source cleanly exits EPR when power budget drops to 120W (<140W)");
+
+    /* 13d. Sink->Source PR_Swap retains swap_in_progress to survive delayed peer Rp->Rd */
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SINK, FASTCHG_CC1);
+    fc.pe.state = PE_PRS_SNK_WAIT_SRC_OFF;
+    fc.pe.typec.swap_in_progress = true;
+    {
+        uint16_t hdr = pd_hdr_make(PD_CTRL_PS_RDY, FASTCHG_DATA_DFP, 2u, FASTCHG_ROLE_SOURCE, 2u, 0u, false);
+        uint8_t raw[2];
+        pd_le16_write(raw, hdr);
+        pd_prl_on_phy_rx(&fc.pe.prl, FASTCHG_SOP, raw, 2u);
+    }
+    CHECK(fc.pe.typec.state == TYPEC_STATE_ATTACHED_SRC && fc.pe.typec.swap_in_progress == true,
+          "R12: Sink->Source PR_Swap retains swap_in_progress on ATTACHED_SRC");
+    env.cc1_state = 0u; /* Peer temporarily Open while switching Rp->Rd */
+    sim_env_advance_ms(&env, &fc, 50u);
+    CHECK(fc.pe.typec.state == TYPEC_STATE_ATTACHED_SRC && fc.pe.typec.attached == true,
+          "R12: Delayed peer Rp->Rd (50ms) does NOT falsely detach during Sink->Source PR_Swap");
+}
+
+/* ============================================================================
+ * 14. Round 13 Regressions (EPR AVS max_mv cap, EPR limit-first check, PPS max_mv clamp)
+ * ============================================================================ */
+static void test_round13_regressions(void) {
+    sim_env_t env;
+    fastchg_ctx_t fc;
+    fastchg_pdo_info_t info;
+
+    /* 14a. pd_pe_source_broadcast_epr_caps clamps budget_mw to source_max_mw BEFORE >=140W check */
+    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    fc.limits.source_max_mw = 100000u;
+    fc.limits.source_max_mv = 20000u;
+    CHECK(pd_pe_source_broadcast_epr_caps(&fc.pe, 140000u) == FASTCHG_ERR_INVALID_ARG,
+          "R13: EPR caps rejected when hardware limits (<140W / <28V) cannot sustain EPR");
+
+    /* 14b. 140W EPR Source caps EPR AVS max_mv to 28V (highest EPR Fixed PDO), not 48V */
+    fc.limits.source_max_mw = 240000u;
+    fc.limits.source_max_mv = 48000u;
+    fc.limits.source_max_ma = 5000u;
+    CHECK(pd_pe_source_broadcast_epr_caps(&fc.pe, 140000u) == FASTCHG_OK && fc.pe.src_pdo_count == 9u,
+          "R13: 140W EPR Source broadcasts 28V Fixed + EPR AVS (9 PDO slots)");
+    pd_decode_pdo(9u, fc.pe.src_pdos[8], &info);
+    CHECK(info.kind == FASTCHG_PDO_EPR_AVS && info.max_mv == 28000u,
+          "R13: 140W EPR AVS max_mv capped to 28000mV matching highest EPR Fixed PDO");
+
+    /* 14c. pd_pe_source_update_power_budget clamps SPR PPS max_mv to source_max_mv */
+    fc.limits.source_max_mv = 20000u;
+    fc.limits.source_max_mw = 65000u;
+    CHECK(pd_pe_source_update_power_budget(&fc.pe, 65000u, true, false) == FASTCHG_OK,
+          "R13: 65W SPR budget with 20V hardware limit updates PDOs");
+    pd_decode_pdo(fc.pe.src_pdo_count, fc.pe.src_pdos[fc.pe.src_pdo_count - 1u], &info);
+    CHECK(info.kind == FASTCHG_PDO_SPR_PPS && info.max_mv == 20000u,
+          "R13: SPR PPS max_mv clamped to source_max_mv (20000mV, not 21000mV)");
+}
+
+/* ============================================================================
+ * 15. Round 14 Regression (ATTACHED_SRC tPDDebounce first-sample timestamp latch)
+ * ============================================================================ */
+static void test_round14_regressions(void) {
+    sim_env_t env;
+    fastchg_ctx_t fc;
+
+    sim_env_init(&env, &fc, TYPEC_PORT_SRC);
+    fc.pe.typec.state = TYPEC_STATE_ATTACHED_SRC;
+    fc.pe.typec.attached = true;
+    fc.pe.typec.polarity = FASTCHG_CC1;
+    fc.pe.typec.state_ts_ms = env.now_ms;
+    env.cc1_state = 1u; /* CC_SRC_RD */
+    env.cc2_state = 0u;
+    /* Simulate 5000ms tickless sleep followed by a single CC-open glitch */
+    env.now_ms += 5000u;
+    env.cc1_state = 0u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    CHECK(fc.pe.typec.attached == true && fc.pe.typec.detach_debouncing == true &&
+          fc.pe.typec.state == TYPEC_STATE_ATTACHED_SRC,
+          "R14: First CC-open sample after 5s tickless sleep latches tPDDebounce without instant detach");
+    /* Glitch recovers at +10ms -> stays attached */
+    env.now_ms += 10u;
+    env.cc1_state = 1u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    CHECK(fc.pe.typec.attached == true && fc.pe.typec.detach_debouncing == false,
+          "R14: Transient CC glitch <15ms recovers cleanly without detaching");
+    /* Sustained CC-open >= 15ms detaches cleanly */
+    env.now_ms += 5000u;
+    env.cc1_state = 0u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    env.now_ms += PD_T_PD_DEBOUNCE_MS;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    CHECK(fc.pe.typec.attached == false && fc.pe.typec.state == TYPEC_STATE_UNATTACHED_SRC,
+          "R14: Sustained CC-open >=15ms detaches cleanly after tickless sleep");
+}
+
+/* ============================================================================
+ * 16. Round 15 Regression (PR_Swap tickless state_ts_ms refresh)
+ * ============================================================================ */
+static void test_round15_regressions(void) {
+    sim_env_t env;
+    fastchg_ctx_t fc;
+
+    sim_env_init(&env, &fc, TYPEC_PORT_DRP);
+    pd_pe_on_attach(&fc.pe, FASTCHG_ROLE_SOURCE, FASTCHG_CC1);
+    fc.pe.typec.state = TYPEC_STATE_ATTACHED_SRC;
+    fc.pe.typec.attached = true;
+    fc.pe.typec.polarity = FASTCHG_CC1;
+    fc.pe.typec.state_ts_ms = env.now_ms;
+    env.cc1_state = 1u; /* CC_SRC_RD */
+    env.vbus_mv = 5000u;
+    /* Simulate >480ms tickless sleep before receiving PR_Swap */
+    env.now_ms += 600u;
+    {
+        uint16_t hdr = pd_hdr_make(PD_CTRL_PR_SWAP, FASTCHG_DATA_UFP, 2u, FASTCHG_ROLE_SINK, 3u, 0u, false);
+        uint8_t raw[2];
+        pd_le16_write(raw, hdr);
+        pd_prl_on_phy_rx(&fc.pe.prl, FASTCHG_SOP, raw, 2u);
+    }
+    CHECK(fc.pe.state == PE_PRS_SRC_OFF && fc.pe.typec.swap_in_progress == true &&
+          fc.pe.typec.state_ts_ms == env.now_ms,
+          "R15: PR_Swap after >480ms tickless sleep refreshes typec.state_ts_ms");
+    /* Next tick must NOT expire swap_in_progress prematurely */
+    env.now_ms += 10u;
+    pd_typec_tick(&fc.pe.typec, env.now_ms);
+    CHECK(fc.pe.typec.swap_in_progress == true && fc.pe.typec.attached == true,
+          "R15: swap_in_progress remains active during PE_PRS_SRC_OFF bleed window");
 }
 
 int main(void) {
@@ -792,6 +1027,11 @@ int main(void) {
     test_round7_regressions();
     test_round8_regressions();
     test_round9_regressions();
+    test_round11_regressions();
+    test_round12_regressions();
+    test_round13_regressions();
+    test_round14_regressions();
+    test_round15_regressions();
 
     printf("==============================================\n");
     printf("libfastchg-g0 Extended Coverage Suite: %d PASSED, %d FAILED\n", g_pass, g_fail);

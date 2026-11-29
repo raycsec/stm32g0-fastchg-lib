@@ -229,7 +229,7 @@ static void pe_apply_power_role_transition(pd_pe_t *pe, fastchg_power_role_t new
     pd_prl_set_roles(&pe->prl, new_pr, pe->prl.drole, pe->prl.spec_rev);
     pe->flags &= (uint8_t)(~(PE_FLAG_CONTRACT | PE_FLAG_PPS | PE_FLAG_AVS | PE_FLAG_EPR));
     pe->deferred_tx_flags &= PE_DEFER_PR_SWAP_PS_RDY;
-    pe->typec.swap_in_progress = (new_pr == FASTCHG_ROLE_SINK);
+    pe->typec.swap_in_progress = true;
     pe->state_ts_ms = now;
     pe->typec.state_ts_ms = now;
     if (new_pr == FASTCHG_ROLE_SOURCE) {
@@ -322,6 +322,7 @@ static void pe_on_prl_rx(void *owner, const pd_prl_msg_t *msg) {
                         pe->state = (pe->prl.prole == FASTCHG_ROLE_SOURCE) ? PE_SRC_READY : PE_SNK_READY;
                     } else if (pe->pending_swap_cmd == PD_CTRL_PR_SWAP || pe->pending_swap_cmd == PD_CTRL_FR_SWAP) {
                         pe->typec.swap_in_progress = true;
+                        pe->typec.state_ts_ms = now;
                         pe->state_ts_ms = now;
                         if (pe->prl.prole == FASTCHG_ROLE_SINK) {
                             /* Sink -> Source: wait for Old Source PS_RDY (vSafe0V) before driving VBUS */
@@ -376,6 +377,10 @@ static void pe_on_prl_rx(void *owner, const pd_prl_msg_t *msg) {
                         (void)pe->pwr->set_vconn(pe->pwr->ctx, pe->typec.polarity, false);
                     }
                     pe->state = (pe->prl.prole == FASTCHG_ROLE_SOURCE) ? PE_SRC_READY : PE_SNK_READY;
+                } else if (pe->state == PE_SNK_WAIT_CAP && pe->typec.swap_in_progress) {
+                    /* New Source asserted VBUS (PS_RDY) after PR_Swap; start fresh tSinkWaitCap window */
+                    pe->typec.swap_in_progress = false;
+                    pe->state_ts_ms = now;
                 }
                 break;
 
@@ -448,6 +453,7 @@ static void pe_on_prl_rx(void *owner, const pd_prl_msg_t *msg) {
                 }
                 if (pd_prl_send_ctrl(&pe->prl, FASTCHG_SOP, PD_CTRL_ACCEPT) == FASTCHG_OK) {
                     pe->typec.swap_in_progress = true;
+                    pe->typec.state_ts_ms = now;
                     pe->state_ts_ms = now;
                     if (pe->prl.prole == FASTCHG_ROLE_SINK) {
                         /* Responder Sink->Source: wait for Old Source PS_RDY before driving 5V */
@@ -598,7 +604,7 @@ static void pe_on_prl_rx(void *owner, const pd_prl_msg_t *msg) {
                         pe_send_source_caps(pe);
                     } else if (pe->prl.prole == FASTCHG_ROLE_SOURCE && action == PD_EPRM_ACTION_ENTER) {
                         uint32_t max_mw = (pe->limits && pe->limits->source_max_mw > 0u) ? pe->limits->source_max_mw : 140000u;
-                        bool cbl_ok = true;
+                        bool cbl_ok = false;
 #if FASTCHG_ENABLE_PD_EMARKER
                         cbl_ok = ((pe->cable.flags & (FASTCHG_CBL_VERIFIED | FASTCHG_CBL_EPR)) == (FASTCHG_CBL_VERIFIED | FASTCHG_CBL_EPR));
 #endif
@@ -648,7 +654,8 @@ static void pe_on_prl_event(void *owner, fastchg_err_t status, bool hard_reset) 
     pd_pe_t *pe = (pd_pe_t *)owner;
     if (!pe) { return; }
 #if FASTCHG_ENABLE_PD_SOURCE
-    if (status == FASTCHG_OK && !hard_reset && pe->prl.prole == FASTCHG_ROLE_SOURCE) {
+    if (status == FASTCHG_OK && !hard_reset && pe->prl.prole == FASTCHG_ROLE_SOURCE &&
+        pe->prl.tx_last_sop == FASTCHG_SOP) {
         if (pe->interlock) { fastchg_interlock_set(pe->interlock, FASTCHG_LOCK_PD_ACTIVE); }
     }
 #endif
@@ -1179,7 +1186,7 @@ fastchg_err_t pd_pe_source_set_power_budget(pd_pe_t *pe, uint32_t max_mw, uint8_
     }
 
 #if FASTCHG_ENABLE_PD_EPR
-    if ((pe->flags & PE_FLAG_EPR) != 0u && (max_mw <= 100000u || !cbl_epr)) {
+    if ((pe->flags & PE_FLAG_EPR) != 0u && (max_mw < 140000u || !cbl_epr)) {
         uint32_t exit_mdo = ((uint32_t)PD_EPRM_ACTION_EXIT << 24);
         pe->flags &= (uint8_t)(~PE_FLAG_EPR);
         (void)pd_prl_send_data(&pe->prl, FASTCHG_SOP, PD_DATA_EPR_MODE, &exit_mdo, 1u);
@@ -1269,9 +1276,12 @@ fastchg_err_t pd_pe_source_update_power_budget(pd_pe_t *pe, uint32_t budget_mw,
     }
     if (allow_pps && budget_w >= 25u && cnt < 7u) {
         uint32_t pps_v = (budget_w >= 45u && max_mv >= 20000u) ? 21000u : 11000u;
-        uint32_t ma_pps = (budget_mw / (pps_v / 1000u) > 3000u) ? 3000u : (budget_mw / (pps_v / 1000u));
-        if (ma_pps > max_ma) { ma_pps = max_ma; }
-        pdos[cnt++] = pd_pdo_spr_pps(5000u, pps_v, ma_pps, false);
+        if (pps_v > max_mv) { pps_v = max_mv; }
+        if (pps_v > 5000u) {
+            uint32_t ma_pps = (budget_mw / (pps_v / 1000u) > 3000u) ? 3000u : (budget_mw / (pps_v / 1000u));
+            if (ma_pps > max_ma) { ma_pps = max_ma; }
+            pdos[cnt++] = pd_pdo_spr_pps(5000u, pps_v, ma_pps, false);
+        }
     }
     if (allow_spr_avs && budget_w >= 27u && max_mv >= 15000u && cnt < 7u) {
         uint32_t ma_lo = (budget_mw / 15u > 3000u) ? 3000u : (budget_mw / 15u);
@@ -1291,28 +1301,43 @@ fastchg_err_t pd_pe_source_broadcast_epr_caps(pd_pe_t *pe, uint32_t budget_mw) {
     uint8_t buf[FASTCHG_MAX_PDOS * 4u];
     uint8_t i;
     uint32_t budget_w;
-    uint32_t max_mv, max_ma;
+    uint32_t max_mv, max_ma, highest_epr_mv = 0u;
     fastchg_err_t err;
-    if (!pe || budget_mw < 100000u) { return FASTCHG_ERR_INVALID_ARG; }
+    if (!pe) { return FASTCHG_ERR_INVALID_ARG; }
     if (pe->limits && pe->limits->source_max_mw > 0u && budget_mw > pe->limits->source_max_mw) {
         budget_mw = pe->limits->source_max_mw;
     }
-    budget_w = budget_mw / 1000u;
     max_mv = (pe->limits && pe->limits->source_max_mv > 0u) ? pe->limits->source_max_mv : 48000u;
+    if (budget_mw < 140000u || max_mv < 28000u) { return FASTCHG_ERR_INVALID_ARG; }
+    budget_w = budget_mw / 1000u;
     max_ma = (pe->limits && pe->limits->source_max_ma > 0u && pe->limits->source_max_ma < 5000u)
                  ? pe->limits->source_max_ma : 5000u;
     memset(pe->src_pdos, 0, sizeof(pe->src_pdos));
     pe->src_pdos[0] = pd_pdo_fixed(5000u, (max_ma < 3000u) ? max_ma : 3000u, (1u << 23) | (1u << 29));
     pe->src_pdos[1] = pd_pdo_fixed(9000u, (max_ma < 3000u) ? max_ma : 3000u, 0u);
     pe->src_pdos[2] = pd_pdo_fixed(15000u, (max_ma < 3000u) ? max_ma : 3000u, 0u);
-    pe->src_pdos[3] = pd_pdo_fixed(20000u, max_ma, 0u);
+    pe->src_pdos[3] = pd_pdo_fixed(20000u, (budget_mw / 20u < max_ma) ? (budget_mw / 20u) : max_ma, 0u);
     {
         uint8_t epr_idx = 7u;
-        if (budget_w >= 140u && max_mv >= 28000u && epr_idx < FASTCHG_MAX_PDOS) { pe->src_pdos[epr_idx++] = pd_pdo_fixed(28000u, max_ma, 0u); }
-        if (budget_w >= 180u && max_mv >= 36000u && epr_idx < FASTCHG_MAX_PDOS) { pe->src_pdos[epr_idx++] = pd_pdo_fixed(36000u, max_ma, 0u); }
-        if (budget_w >= 240u && max_mv >= 48000u && epr_idx < FASTCHG_MAX_PDOS) { pe->src_pdos[epr_idx++] = pd_pdo_fixed(48000u, max_ma, 0u); }
+        /* USB PD 3.1/3.2 Table 10-12: mandatory EPR Fixed PDOs & EPR AVS max_mv capped to highest Fixed PDO */
+        if (budget_w >= 140u && max_mv >= 28000u && epr_idx < FASTCHG_MAX_PDOS) {
+            uint32_t ma28 = (budget_mw / 28u < max_ma) ? (budget_mw / 28u) : max_ma;
+            pe->src_pdos[epr_idx++] = pd_pdo_fixed(28000u, ma28, 0u);
+            highest_epr_mv = 28000u;
+        }
+        if (budget_w > 140u && max_mv >= 36000u && epr_idx < FASTCHG_MAX_PDOS) {
+            uint32_t ma36 = (budget_mw / 36u < max_ma) ? (budget_mw / 36u) : max_ma;
+            pe->src_pdos[epr_idx++] = pd_pdo_fixed(36000u, ma36, 0u);
+            highest_epr_mv = 36000u;
+        }
+        if (budget_w > 180u && max_mv >= 48000u && epr_idx < FASTCHG_MAX_PDOS) {
+            uint32_t ma48 = (budget_mw / 48u < max_ma) ? (budget_mw / 48u) : max_ma;
+            pe->src_pdos[epr_idx++] = pd_pdo_fixed(48000u, ma48, 0u);
+            highest_epr_mv = 48000u;
+        }
+        if (highest_epr_mv == 0u) { return FASTCHG_ERR_INVALID_ARG; }
         if (epr_idx < FASTCHG_MAX_PDOS) {
-            pe->src_pdos[epr_idx++] = pd_pdo_epr_avs(15000u, (max_mv > 48000u) ? 48000u : max_mv,
+            pe->src_pdos[epr_idx++] = pd_pdo_epr_avs(15000u, highest_epr_mv,
                                                      (uint8_t)((budget_w > 240u) ? 240u : budget_w));
         }
         pe->src_pdo_count = epr_idx;
@@ -1419,8 +1444,9 @@ void pd_pe_tick(pd_pe_t *pe, uint32_t now_ms) {
     if (pe->pwr && pe->pwr->read_telemetry) { (void)pe->pwr->read_telemetry(pe->pwr->ctx, &vbus_mv, &ibus_ma, &temp_c); }
 
     switch (pe->state) {
-        case PE_SNK_WAIT_CAP:
-            if ((now_ms - pe->state_ts_ms) >= PD_T_SINK_WAIT_CAP_MS) {
+        case PE_SNK_WAIT_CAP: {
+            uint32_t wait_cap_to = pe->typec.swap_in_progress ? 550u : PD_T_SINK_WAIT_CAP_MS;
+            if ((now_ms - pe->state_ts_ms) >= wait_cap_to) {
                 if (pe->snk_wait_cap_retries < 2u) {
                     pe->snk_wait_cap_retries++;
                     pe_trigger_hard_reset(pe, now_ms);
@@ -1430,6 +1456,7 @@ void pd_pe_tick(pd_pe_t *pe, uint32_t now_ms) {
                 }
             }
             break;
+        }
 
         case PE_SNK_SELECT_CAP:
             if ((now_ms - pe->state_ts_ms) >= PD_T_SENDER_RESPONSE_MS) {
